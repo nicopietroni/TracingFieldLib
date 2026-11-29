@@ -67,6 +67,7 @@
 #include <quad_mesh_functions.h>
 #include <quadmesh_smooth_separatrix.h>
 #include <new>
+#include <memory>
 
 template <class ScalarType> class MeshPatchDecomposition {
   // MESH DATA
@@ -113,6 +114,15 @@ template <class ScalarType> class MeshPatchDecomposition {
   Geo::CrossPathSampling<ScalarType> PathSampl;
   Geo::PatchManaging<ScalarType> PatchM;
   Geo::PatchDecomposer<ScalarType> PDeco;
+
+  // NEW: the conditions created by InitConditions (before they were never
+  // deleted); the ones added by AddExtraCondition belong to the caller
+  std::vector<std::unique_ptr<Geo::PatchCondition<ScalarType>>> OwnedConditions;
+
+  void AddOwnedCondition(Geo::PatchCondition<ScalarType> *PCond) {
+    OwnedConditions.emplace_back(PCond);
+    PDeco.AddCondition(PCond);
+  }
 
   void CleanMeshArtifacts() {
     // ScalarType AVLen = AvgEdgeLen(TriVertPos, TriConnectivity);
@@ -540,24 +550,45 @@ public:
     PDeco.AddCondition(PCond);
   }
 
+  // void InitConditions() {
+  //   PDeco.ClearConditions();
+  //   if (single_boundary_cond)
+  //     PDeco.AddCondition(new Geo::SingleBoundaryCondition<ScalarType>());
+  //   if (disk_like_cond)
+  //     PDeco.AddCondition(new Geo::DiskLikeCondition<ScalarType>());
+  //   if (self_connection_cond)
+  //     PDeco.AddCondition(new Geo::SelfConnectingPatchCondition<ScalarType>());
+  //   if (single_sing_cond)
+  //     PDeco.AddCondition(new Geo::SingleSingularityCondition<ScalarType>());
+  //   if (match_sing_cond)
+  //     PDeco.AddCondition(new Geo::MathchSingularityCondition<ScalarType>());
+  //   if ((MinSides > 0) || (MaxSides > 0))
+  //     PDeco.AddCondition(
+  //         new Geo::NumSidesCondition<ScalarType>(MinSides, MaxSides));
+
+  //   if (CCAbility > 0)
+  //     PDeco.AddCondition(new Geo::CCabilityCondition<ScalarType>(CCAbility));
+  // }
+  // (same conditions, now owned: deleted when cleared or with the object)
   void InitConditions() {
     PDeco.ClearConditions();
+    OwnedConditions.clear();
     if (single_boundary_cond)
-      PDeco.AddCondition(new Geo::SingleBoundaryCondition<ScalarType>());
+      AddOwnedCondition(new Geo::SingleBoundaryCondition<ScalarType>());
     if (disk_like_cond)
-      PDeco.AddCondition(new Geo::DiskLikeCondition<ScalarType>());
+      AddOwnedCondition(new Geo::DiskLikeCondition<ScalarType>());
     if (self_connection_cond)
-      PDeco.AddCondition(new Geo::SelfConnectingPatchCondition<ScalarType>());
+      AddOwnedCondition(new Geo::SelfConnectingPatchCondition<ScalarType>());
     if (single_sing_cond)
-      PDeco.AddCondition(new Geo::SingleSingularityCondition<ScalarType>());
+      AddOwnedCondition(new Geo::SingleSingularityCondition<ScalarType>());
     if (match_sing_cond)
-      PDeco.AddCondition(new Geo::MathchSingularityCondition<ScalarType>());
+      AddOwnedCondition(new Geo::MathchSingularityCondition<ScalarType>());
     if ((MinSides > 0) || (MaxSides > 0))
-      PDeco.AddCondition(
+      AddOwnedCondition(
           new Geo::NumSidesCondition<ScalarType>(MinSides, MaxSides));
 
     if (CCAbility > 0)
-      PDeco.AddCondition(new Geo::CCabilityCondition<ScalarType>(CCAbility));
+      AddOwnedCondition(new Geo::CCabilityCondition<ScalarType>(CCAbility));
   }
 
   MeshPatchDecomposition(std::vector<Geo::Point3<ScalarType>> &_TriVertPos,
@@ -615,6 +646,17 @@ public:
   }
 
   Geo::PatchManaging<ScalarType> &PatchManager() { return PatchM; }
+
+  // NEW: access to the decomposer, e.g. to save the layout or to set
+  // parameters not exposed here (set them before ExtractPatches)
+  Geo::PatchDecomposer<ScalarType> &Decomposer() { return PDeco; }
+
+  // NEW: more smoothing of the paths after the decomposition (the same of
+  // the end of DecomposePatches, Passes times; the paths are features)
+  void SmoothPathsAgain(size_t Passes) {
+    for (size_t i = 0; i < Passes; i++)
+      SmoothPaths();
+  }
 
   void GetVertexPaths(std::vector<std::vector<int>> &VertPaths) {
     PathSampl.GetVertexSelectedPaths(VertPaths);

@@ -42,6 +42,10 @@ namespace Geo {
 template <class ScalarType> class PatchCondition {
 
 public:
+  // NEW: the conditions are deleted through the base pointer (owned by
+  // MeshPatchDecomposition)
+  virtual ~PatchCondition() {}
+
   // ScalarType elapsed_time;
 
   virtual void UpdatePatchIndex(std::map<int, int> &PatchIdxRemap) {

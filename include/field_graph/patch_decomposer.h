@@ -319,6 +319,9 @@ namespace Geo
 
     int sing_dist_interval_step;
     int dynamics_smooth_steps;
+    // NEW: after each dynamic smoothing the smoothed vertices are projected
+    // back on the surface at Init (no drift from the input); default false
+    bool reproject_on_smooth;
     std::set<int> FixedPaths;
 
     void ClearConditions() { PConditions.clear(); }
@@ -1207,6 +1210,24 @@ namespace Geo
       UVP.Steps = smooth_steps;
       Geo::Local_Param_Smooth<ScalarType>::Smooth(PatchMan.VertPos,
                                                   PatchMan.Faces, UVP);
+
+      // NEW (optional): the smoothed vertices back on the surface at Init
+      // (same connectivity: the decomposition does not change it)
+      if (reproject_on_smooth && (OrigVertPos.size() == PatchMan.VertPos.size()))
+      {
+        for (size_t i = 0; i < ToSmoothVert.size(); i++)
+        {
+          int IndexV = ToSmoothVert[i];
+          int closestF;
+          Geo::Point3<ScalarType> ProjPos;
+          bool found = ReprojGrid.GridClosest(OrigVertPos, PatchMan.Faces,
+                                              PatchMan.VertPos[IndexV],
+                                              ReprojGrid.bbox.Diag(),
+                                              closestF, ProjPos);
+          if (found)
+            PatchMan.VertPos[IndexV] = ProjPos;
+        }
+      }
 
       // //reproject the vertices to the original one to avoid drifting
       // for (size_t i = 0; i < PatchMan.VertPos.size(); i++) {
@@ -2488,6 +2509,7 @@ namespace Geo
       relax_paths = false;
 
       dynamics_smooth_steps = 5;
+      reproject_on_smooth = false;
       sing_dist_interval_step = 0;
 
       prefer_feature_features = true;

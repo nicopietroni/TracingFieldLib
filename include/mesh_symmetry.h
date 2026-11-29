@@ -279,6 +279,21 @@ public:
                                                Plane);
     RemoveFacesOnNegativeSide(TriVertPos, TriConnectivity, Plane);
 
+    // FIX: a vertex exactly on the plane could leave a face with a repeated
+    // vertex (e.g. 30 45 30), zero area, its vertex non manifold; removed
+    // (nothing changes when there is none)
+    std::vector<std::vector<int>> CleanConnectivity;
+    for (size_t i = 0; i < TriConnectivity.size(); i++) {
+      std::set<int> FaceV(TriConnectivity[i].begin(), TriConnectivity[i].end());
+      if (FaceV.size() < TriConnectivity[i].size())
+        continue;
+      CleanConnectivity.push_back(TriConnectivity[i]);
+    }
+    if (CleanConnectivity.size() < TriConnectivity.size()) {
+      TriConnectivity = CleanConnectivity;
+      RemoveUnfererencedVert(TriVertPos, TriConnectivity);
+    }
+
     // then update the features and corners, as some of them might be lost
     // during cutting
     TriFeatures = GetFeaturesFromPosSet(FeatureSet, TriVertPos, TriConnectivity);
