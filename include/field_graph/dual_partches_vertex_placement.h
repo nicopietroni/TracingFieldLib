@@ -105,6 +105,10 @@ public:
   std::vector<std::vector<ScalarType>> EdgeCCRatios;
 
   bool fix_singularities = false;
+  // NEW: the split edges at the middle of the sides (by length, so that the
+  // two patches sharing a side take the same edge) and kept there, only the
+  // central vertex optimized (default false)
+  bool fix_sides = false;
 
 private:
   bool IsCorner(const int IndexPatch, const int IndexV) {
@@ -1171,6 +1175,49 @@ private:
     return MidEdges;
   }
 
+  // NEW: for each side the edge closest to the middle of the side by length
+  // (3D); the same edge for the two patches sharing the side (the ties
+  // broken by the positions of the edge)
+  std::vector<std::pair<int, int>> GetMidLengthSideEdges(const int IndexPatch) {
+    std::vector<std::pair<int, int>> MidEdges;
+    const std::vector<std::vector<std::pair<int, int>>> &SidePatch =
+        PData.EdgePatchSides[IndexPatch][0];
+    const std::vector<Geo::Point3<ScalarType>> &Pos =
+        PData.PatchVertPos[IndexPatch];
+    for (size_t s = 0; s < SidePatch.size(); s++) {
+      std::vector<ScalarType> EdgeL(SidePatch[s].size());
+      ScalarType SideL = 0;
+      for (size_t e = 0; e < SidePatch[s].size(); e++) {
+        EdgeL[e] = (Pos[SidePatch[s][e].first] - Pos[SidePatch[s][e].second]).Norm();
+        SideL += EdgeL[e];
+      }
+      ScalarType Half = SideL / 2;
+      ScalarType CurrL = 0;
+      ScalarType BestD = std::numeric_limits<ScalarType>::max();
+      EdgeKeyType BestKey;
+      int BestE = -1;
+      for (size_t e = 0; e < SidePatch[s].size(); e++) {
+        ScalarType MidL = CurrL + EdgeL[e] / 2;
+        CurrL += EdgeL[e];
+        ScalarType D = fabs(MidL - Half);
+        Geo::Point3<ScalarType> P0 = Pos[SidePatch[s][e].first];
+        Geo::Point3<ScalarType> P1 = Pos[SidePatch[s][e].second];
+        EdgeKeyType Key(std::min(P0, P1), std::max(P0, P1));
+        // (the same edge from both directions: ties by the key)
+        ScalarType Tol = SideL * (ScalarType)1e-9;
+        bool better = (D < BestD - Tol) ||
+                      ((fabs(D - BestD) <= Tol) && (BestE >= 0) && (Key < BestKey));
+        if ((BestE < 0) || better) {
+          BestD = D;
+          BestE = e;
+          BestKey = Key;
+        }
+      }
+      MidEdges.push_back(SidePatch[s][BestE]);
+    }
+    return MidEdges;
+  }
+
   bool FindBestSidePos(const EnergyMode &EMode) {
 
     int NumPatches = PData.PatchVertPos.size();
@@ -1289,7 +1336,12 @@ private:
       if (CentralV[i] < 0)
         continue;
       BestSplEdges[i] = GetMidSideEdges(i);
+      // NEW: fixed sides at the middle by length
+      if (fix_sides)
+        BestSplEdges[i] = GetMidLengthSideEdges(i);
     }
+    if (fix_sides)
+      return;
     // std::cout << "WARNING USING MIDDLE EDGE AS SPLIT EDGE" << std::endl;
     // exit(0);
     // return;
@@ -1557,7 +1609,8 @@ public:
       if (!fix_singularities)
         modified |= FindBestCentralPos(EMode_Center);
 
-      if (InitMode != IET_CCAbility)
+      // if (InitMode != IET_CCAbility)
+      if ((InitMode != IET_CCAbility) && (!fix_sides))
         modified |= FindBestSidePos(EMode_Side);
 
       if (!modified) {
@@ -1571,7 +1624,8 @@ public:
     }
     // check only at the end
     BorderSnapRatio = OldSnapRatio;
-    if ((BorderSnapRatio > 0) && (SnapBorders)) {
+    // if ((BorderSnapRatio > 0) && (SnapBorders)) {
+    if ((BorderSnapRatio > 0) && (SnapBorders) && (!fix_sides)) {
       FindBestSidePos(EMode_Side);
       FindBestCentralPos(EMode_Center);
     }

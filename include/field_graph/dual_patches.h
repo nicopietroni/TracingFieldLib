@@ -490,6 +490,16 @@ public:
     // BorderSnapRatio). Off = the old behaviour
     bool SnapSides;
     ScalarType SideSnapRatio;
+    // NEW: the policy of DualVertexPlacement: the initial split edges, the
+    // energy minimized by the split edges and by the central vertex (default
+    // as before: split edges from the Catmull-Clark ratios, central vertex
+    // from the quadrangulation energy)
+    typename DualVertexPlacement<ScalarType>::InitEnergyType InitSplitMode;
+    typename DualVertexPlacement<ScalarType>::EnergyMode SideEnergy;
+    typename DualVertexPlacement<ScalarType>::EnergyMode CenterEnergy;
+    // the split edges at the middle of the sides (by length) and kept there,
+    // only the central vertex optimized (default false)
+    bool FixSplitEdges;
     // int SmoothSteps;
 
     DualParameter() {
@@ -505,6 +515,10 @@ public:
       OptimizeForQuad = false;
       SnapSides = false;
       SideSnapRatio = 0.1;
+      InitSplitMode = DualVertexPlacement<ScalarType>::IET_CCAbility;
+      SideEnergy = DualVertexPlacement<ScalarType>::EM_CCAbility;
+      CenterEnergy = DualVertexPlacement<ScalarType>::EM_Quadrangulation;
+      FixSplitEdges = false;
       // RType = RT_CCability;
       //  SmoothSteps = 5;
     }
@@ -616,8 +630,14 @@ public:
 
     DualVP.SnapBorders = DualParam.SnapSides;
     DualVP.BorderSnapRatio = DualParam.SideSnapRatio;
+    // DualVP.Init(ToSplit, PatchesParam.PatchVertUVLSC,
+    //             PatchesParam.PatchVertUVTutte);
+    // NEW: the policy of the parameters (default as before)
+    DualVP.InitMode = DualParam.InitSplitMode;
+    DualVP.fix_sides = DualParam.FixSplitEdges;
     DualVP.Init(ToSplit, PatchesParam.PatchVertUVLSC,
-                PatchesParam.PatchVertUVTutte);
+                PatchesParam.PatchVertUVTutte, DualParam.SideEnergy,
+                DualParam.CenterEnergy);
     DualVP.Optimize();
     if (!DualParam.BorderAnchors.empty())
       DualVP.PlaceSidesOnAnchors(DualParam.BorderAnchors);
