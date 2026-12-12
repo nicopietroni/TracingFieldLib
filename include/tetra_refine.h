@@ -47,6 +47,7 @@
 #include <cassert>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <queue>
 #include <set>
@@ -501,6 +502,83 @@ inline int MarkTetraWithTwoSurfaceFaces(
   return Num;
 }
 
+// marks the SURFACE edges (on a boundary face) whose two vertices are both
+// feature vertices but that are not feature edges (e.g. across a face
+// between two feature lines): no sheet can pass between the two features
+// there. The midpoint is on the surface (its geometry does not change).
+// FeatureE: the feature edges (tet mesh vertices). SkipVerts (optional): the
+// edges with a vertex there are not marked. Returns the number of marked
+// edges
+inline int MarkSurfaceEdgesBetweenFeatureVerts(
+    const std::vector<std::vector<int>> &Tetra,
+    const std::vector<std::pair<int, int>> &FeatureE,
+    std::set<EdgeKey> &Marked, const std::set<int> *SkipVerts = nullptr,
+    std::set<EdgeKey> *NumSkipped = nullptr) {
+  std::set<int> FeatV;
+  std::set<EdgeKey> FeatE;
+  for (size_t i = 0; i < FeatureE.size(); i++) {
+    FeatV.insert(FeatureE[i].first);
+    FeatV.insert(FeatureE[i].second);
+    FeatE.insert(Key(FeatureE[i].first, FeatureE[i].second));
+  }
+  std::set<std::array<int, 3>> BF;
+  BoundaryFaces(Tetra, BF);
+  int Num = 0;
+  for (auto &F : BF)
+    for (int j = 0; j < 3; j++) {
+      int a = F[j], b = F[(j + 1) % 3];
+      if ((FeatV.count(a) == 0) || (FeatV.count(b) == 0))
+        continue;
+      EdgeKey K = Key(a, b);
+      if (FeatE.count(K) > 0)
+        continue;
+      if ((SkipVerts != nullptr) &&
+          ((SkipVerts->count(a) > 0) || (SkipVerts->count(b) > 0))) {
+        // (counted: skipped because of a skipped vertex, e.g. concave)
+        if (NumSkipped != nullptr)
+          NumSkipped->insert(K);
+        continue;
+      }
+      if (Marked.insert(K).second)
+        Num++;
+    }
+  return Num;
+}
+
+// marks the FEATURE edges whose two vertices are both corners (a whole
+// feature segment of one edge, e.g. a short convex edge between two
+// corners): split once, the midpoint is on the feature and a sheet can
+// cross it there (the two halves are feature edges again, see
+// RemapFeaturesByPosition). Corners: the given ones plus the feature
+// vertices with a number of feature edges other than two (ends and
+// branchings). SkipVerts as above. Returns the number of marked edges
+inline int MarkFeatureEdgesBetweenCorners(
+    const std::vector<std::pair<int, int>> &FeatureE,
+    const std::set<int> &Corners, std::set<EdgeKey> &Marked,
+    const std::set<int> *SkipVerts = nullptr) {
+  std::set<int> CornerV = Corners;
+  std::map<int, int> FeatVal;
+  for (size_t i = 0; i < FeatureE.size(); i++) {
+    FeatVal[FeatureE[i].first]++;
+    FeatVal[FeatureE[i].second]++;
+  }
+  for (auto &FV : FeatVal)
+    if (FV.second != 2)
+      CornerV.insert(FV.first);
+  int Num = 0;
+  for (size_t i = 0; i < FeatureE.size(); i++) {
+    int a = FeatureE[i].first, b = FeatureE[i].second;
+    if ((CornerV.count(a) == 0) || (CornerV.count(b) == 0))
+      continue;
+    if ((SkipVerts != nullptr) &&
+        ((SkipVerts->count(a) > 0) || (SkipVerts->count(b) > 0)))
+      continue;
+    if (Marked.insert(Key(a, b)).second)
+      Num++;
+  }
+  return Num;
+}
+
 // FEATURES AFTER A REFINEMENT (or a tetrahedralization) that keeps the
 // surface geometry: the new feature edges are the new surface edges with
 // both vertices on the same old feature segment (an old edge, or a piece of
@@ -784,6 +862,7 @@ int VerticesOnTriangles(
   }
   return Num;
 }
+
 
 } // namespace TetraRefine
 

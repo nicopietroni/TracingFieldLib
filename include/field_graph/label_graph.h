@@ -194,6 +194,15 @@ public:
   // (which of the two surface faces it continues), as Chain * 2 + Side
   std::vector<int> NodesOnConcaveELabel;
 
+  // PRECOMPUTED SWITCH PATHS (optional, see M3SheetWalks::
+  // ConcaveSwitchPaths): the switch lines from the concave chains as edge
+  // polylines, the switch arcs only on their edges; the solve takes each
+  // path whole or not at all. SwitchPathLabel: the concave label of each
+  std::vector<std::vector<std::pair<int, int>>> SwitchPaths;
+  std::vector<int> SwitchPathLabel;
+  // the singular curve where each path ends (-1: the surface)
+  std::vector<int> SwitchPathEndCurve;
+
   // nodes on convex edges by vert
   std::vector<int> NodesOnConvexEByV;
   // nodes on concave edges by vert
@@ -1285,6 +1294,9 @@ public:
     EnabledN.clear();
     NodesOnConcaveE.clear();
     NodesOnConcaveELabel.clear();
+    SwitchPaths.clear();
+    SwitchPathLabel.clear();
+    SwitchPathEndCurve.clear();
     NodesOnConcaveEByV.clear();
     NodesOnConcaveEByVLabel.clear();
     ConcaveCover.clear();

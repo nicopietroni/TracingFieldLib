@@ -100,6 +100,9 @@ public:
   // the solution (e.g. the sides of the concave edges, see
   // LabelNeighOrientedGraph::ConcaveCover). Set before InitConstraints.
   std::vector<std::vector<int>> CoverNodes;
+  // edges made exits to end on sheets already traced (T junctions, e.g.
+  // the sequence of sets): not surface, ConcaveChainForbidden ignores them
+  std::set<std::pair<int, int>> TJunctionEdges;
   // the same as variables (groups without any variable are skipped:
   // Cover_Group gives the index in CoverNodes of each constraint)
   std::vector<std::vector<int>> Cover_Constr;
@@ -508,7 +511,12 @@ public:
   // consecutive seeds are on the same sheet (and the whole chain). So the
   // variables with an exit edge at such a vertex that is not a chain edge
   // are returned (to be forced false). Only for the extraction of the sheet
-  // of the chain: no other sheet can end at a vertex of the chain
+  // of the chain: no other sheet can end at a vertex of the chain.
+  // Only the vertices where two edges of the SAME concave chain meet (the
+  // label of the seeds, M3Graph.NodesOnConcaveELabel: the group by M3
+  // direction): where two different chains meet (e.g. a chain split by a
+  // sharp turn) the continuity is not forced, the solver used the M3
+  // switches to keep it
   void ConcaveChainForbidden(const std::vector<int> &SeedNodes,
                              std::vector<int> &ForbiddenVars) const {
     ForbiddenVars.clear();
@@ -520,29 +528,72 @@ public:
       const std::vector<int> &F =
           InternalFaces[Field::FrameFieldM3Graph::ElemOfNode(n)];
       for (int l = 0; l < (int)F.size(); l++)
-        if (M3Graph.IsExitLabel(n, l))
-          EE.push_back(Key(F[l], F[(l + 1) % F.size()]));
+        if (M3Graph.IsExitLabel(n, l)) {
+          // (the T junction exits are not surface: a seed ending on a
+          // traced sheet is not forced false)
+          std::pair<int, int> K = Key(F[l], F[(l + 1) % F.size()]);
+          if (TJunctionEdges.count(K) == 0)
+            EE.push_back(K);
+        }
     };
-    std::vector<int> Seeds = SeedNodes;
-    for (const auto &G : CoverNodes)
-      Seeds.insert(Seeds.end(), G.begin(), G.end());
+    // std::vector<int> Seeds = SeedNodes;
+    // for (const auto &G : CoverNodes)
+    //   Seeds.insert(Seeds.end(), G.begin(), G.end());
+    // the chain label of the concave nodes (-1 unknown)
+    std::map<int, int> NodeLabel;
+    for (size_t i = 0; i < M3Graph.NodesOnConcaveE.size(); i++)
+      if (i < M3Graph.NodesOnConcaveELabel.size())
+        NodeLabel[M3Graph.NodesOnConcaveE[i]] = M3Graph.NodesOnConcaveELabel[i];
+    for (size_t i = 0; i < M3Graph.NodesOnConcaveEByV.size(); i++)
+      if (i < M3Graph.NodesOnConcaveEByVLabel.size())
+        NodeLabel[M3Graph.NodesOnConcaveEByV[i]] =
+            M3Graph.NodesOnConcaveEByVLabel[i];
+    auto LabelOf = [&](int n) {
+      auto It = NodeLabel.find(n);
+      return (It != NodeLabel.end()) ? It->second : -1;
+    };
+    // the seeds with their chain (a covering group: the label of one of
+    // its concave nodes, the other ones can be in other M3 directions)
+    std::vector<std::pair<int, int>> Seeds;
+    for (int n : SeedNodes)
+      Seeds.push_back(std::make_pair(n, LabelOf(n)));
+    for (const auto &G : CoverNodes) {
+      int L = -1;
+      for (int n : G)
+        if ((L = LabelOf(n)) >= 0)
+          break;
+      for (int n : G)
+        Seeds.push_back(std::make_pair(n, L));
+    }
     std::set<std::pair<int, int>> ChainE;
+    // the edges of each chain
+    std::map<int, std::set<std::pair<int, int>>> ChainEL;
     std::vector<std::pair<int, int>> EE;
-    for (int n : Seeds) {
+    for (auto &S : Seeds) {
+      int n = S.first;
       if ((n < 0) || (n >= (int)M3Graph.NumNodes()))
         continue;
       ExitEdges(n, EE);
       ChainE.insert(EE.begin(), EE.end());
+      ChainEL[S.second].insert(EE.begin(), EE.end());
     }
-    std::map<int, int> Valence;
-    for (auto &E : ChainE) {
-      Valence[E.first]++;
-      Valence[E.second]++;
-    }
+    // std::map<int, int> Valence;
+    // for (auto &E : ChainE) { Valence[E.first]++; Valence[E.second]++; }
+    // (two edges of the same chain at the vertex; unknown label: each
+    // edge a chain of its own)
     std::set<int> ChainV;
-    for (auto &V : Valence)
-      if (V.second >= 2)
-        ChainV.insert(V.first);
+    for (auto &CL : ChainEL) {
+      if (CL.first < 0)
+        continue;
+      std::map<int, int> Valence;
+      for (auto &E : CL.second) {
+        Valence[E.first]++;
+        Valence[E.second]++;
+      }
+      for (auto &V : Valence)
+        if (V.second >= 2)
+          ChainV.insert(V.first);
+    }
     for (size_t v = 0; v < M3VarToNode.size(); v++) {
       ExitEdges(M3VarToNode[v], EE);
       for (auto &E : EE)

@@ -36,6 +36,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <queue>
 #include <set>
 #include <string>
 #include <vector>
@@ -369,6 +370,607 @@ public:
               << SingVerts.size() << " singular vertices, " << Edges.size()
               << " edges" << (SideEdgesOnly ? " (side edges of the walks)" : "")
               << std::endl;
+  }
+
+  // (old: the switch paths from the concave chains to the end of the walk
+  // only; now SwitchPathsFromFeatures, also to the singularities and from
+  // them)
+  // // SWITCH PATHS FROM THE CONCAVE CHAINS (precomputed switch lines, taken
+  // // whole or not at all by the solve): from points sampled along each
+  // // concave chain (the labels of G.NodesOnConcaveE; at least MinPerChain
+  // // per chain, one every StepEdges average edge lengths) the walk of the
+  // // sheet leaving the chain: from the concave node along its in plane
+  // // direction perpendicular to the concave edge, away from it (the
+  // // oriented direction, M6), until it stops (surface, nothing continuing).
+  // // The switch line is the shortest path of edges on the faces of the walk
+  // // from the concave edge to a vertex of EndVerts (surface, singular) of the
+  // // last face of the walk, never on a surface edge (SurfE). Paths: the edge
+  // // polylines (no duplicates); PathLabel: the concave label of each
+  // void ConcaveSwitchPaths(const std::set<int> &EndVerts,
+  //                         const std::set<std::pair<int, int>> &SurfE,
+  //                         const int MinPerChain, const ScalarType StepEdges,
+  //                         std::vector<std::vector<std::pair<int, int>>> &Paths,
+  //                         std::vector<int> &PathLabel) const {
+  //   Paths.clear();
+  //   PathLabel.clear();
+  //   auto Key = [](int a, int b) {
+  //     return std::make_pair(std::min(a, b), std::max(a, b));
+  //   };
+  //   // the average edge length (of the faces)
+  //   ScalarType AvgE = 0;
+  //   size_t NumE = 0;
+  //   for (const std::vector<int> &T : Faces)
+  //     for (int j = 0; j < 3; j++) {
+  //       AvgE += (VertPos[T[j]] - VertPos[T[(j + 1) % 3]]).Norm();
+  //       NumE++;
+  //     }
+  //   AvgE = (NumE > 0) ? AvgE / NumE : 1;
+  //   // the concave edge of a concave node: the exit label of its face
+  //   auto ConcEdge = [&](int n, std::pair<int, int> &E) {
+  //     int f = Field::FrameFieldM3Graph::ElemOfNode(n);
+  //     const std::vector<int> &T = Faces[f];
+  //     for (int k = 0; k < 3; k++)
+  //       if (G.IsExitLabel(n, k)) {
+  //         E = Key(T[k], T[(k + 1) % 3]);
+  //         return true;
+  //       }
+  //     return false;
+  //   };
+  //   // the concave nodes by label
+  //   std::map<int, std::vector<int>> ByLabel;
+  //   for (size_t i = 0; i < G.NodesOnConcaveE.size(); i++)
+  //     if (i < G.NodesOnConcaveELabel.size())
+  //       ByLabel[G.NodesOnConcaveELabel[i]].push_back(G.NodesOnConcaveE[i]);
+  //   std::set<std::vector<std::pair<int, int>>> Seen;
+  //   int NumWalks = 0, NumNoEnd = 0;
+  //   for (auto &BL : ByLabel) {
+  //     // the chain ordered (its concave edges, from an end or anywhere if
+  //     // closed) and the arc length at each vertex
+  //     std::vector<std::pair<int, int>> NodeE;
+  //     std::vector<int> Nodes;
+  //     std::map<int, std::vector<int>> Adj;
+  //     std::set<std::pair<int, int>> ChainE;
+  //     for (int n : BL.second) {
+  //       std::pair<int, int> E;
+  //       if (!ConcEdge(n, E) || !Usable(n))
+  //         continue;
+  //       Nodes.push_back(n);
+  //       NodeE.push_back(E);
+  //       if (ChainE.insert(E).second) {
+  //         Adj[E.first].push_back(E.second);
+  //         Adj[E.second].push_back(E.first);
+  //       }
+  //     }
+  //     if (Nodes.empty())
+  //       continue;
+  //     std::set<int> ChainV;
+  //     for (auto &E : ChainE) {
+  //       ChainV.insert(E.first);
+  //       ChainV.insert(E.second);
+  //     }
+  //     std::map<int, ScalarType> S;
+  //     ScalarType Len = 0;
+  //     {
+  //       int Start = Adj.begin()->first;
+  //       for (auto &A : Adj)
+  //         if (A.second.size() == 1) {
+  //           Start = A.first;
+  //           break;
+  //         }
+  //       // (the components one after the other)
+  //       std::set<int> Vis;
+  //       std::vector<int> Order;
+  //       for (int s0 = Start;;) {
+  //         std::vector<int> Stack(1, s0);
+  //         while (!Stack.empty()) {
+  //           int v = Stack.back();
+  //           Stack.pop_back();
+  //           if (!Vis.insert(v).second)
+  //             continue;
+  //           if (!Order.empty() && (S.count(v) == 0)) {
+  //             // (the length from the closest visited neighbour)
+  //             ScalarType Best = -1;
+  //             for (int w : Adj[v])
+  //               if (S.count(w) > 0) {
+  //                 Best = S[w] + (VertPos[v] - VertPos[w]).Norm();
+  //                 break;
+  //               }
+  //             S[v] = (Best >= 0) ? Best : Len;
+  //           } else if (S.count(v) == 0)
+  //             S[v] = Len;
+  //           Len = std::max(Len, S[v]);
+  //           Order.push_back(v);
+  //           for (int w : Adj[v])
+  //             if (Vis.count(w) == 0)
+  //               Stack.push_back(w);
+  //         }
+  //         int Next = -1;
+  //         for (auto &A : Adj)
+  //           if (Vis.count(A.first) == 0) {
+  //             Next = A.first;
+  //             break;
+  //           }
+  //         if (Next < 0)
+  //           break;
+  //         s0 = Next;
+  //       }
+  //     }
+  //     // the samples: K regular positions along the chain, the closest
+  //     // concave node to each (both sides of the edge when there)
+  //     int K = std::max(MinPerChain,
+  //                      (int)std::ceil(Len / std::max(StepEdges * AvgE,
+  //                                                    (ScalarType)1e-12)));
+  //     std::set<int> Chosen;
+  //     for (int i = 0; i < K; i++) {
+  //       ScalarType Target = (Len * (i + (ScalarType)0.5)) / K;
+  //       ScalarType BestD = std::numeric_limits<ScalarType>::max();
+  //       std::pair<int, int> BestE(-1, -1);
+  //       for (size_t j = 0; j < Nodes.size(); j++) {
+  //         ScalarType Sj = (S[NodeE[j].first] + S[NodeE[j].second]) / 2;
+  //         ScalarType Dj = std::fabs(Sj - Target);
+  //         if (Dj < BestD) {
+  //           BestD = Dj;
+  //           BestE = NodeE[j];
+  //         }
+  //       }
+  //       for (size_t j = 0; j < Nodes.size(); j++)
+  //         if (NodeE[j] == BestE)
+  //           Chosen.insert(Nodes[j]);
+  //     }
+  //     // the walk and the line from each chosen node
+  //     for (int n : Chosen) {
+  //       int f = Field::FrameFieldM3Graph::ElemOfNode(n);
+  //       std::pair<int, int> CE;
+  //       ConcEdge(n, CE);
+  //       CoordType Ed = VertPos[CE.second] - VertPos[CE.first];
+  //       Ed.Normalize();
+  //       CoordType Mid = (VertPos[CE.first] + VertPos[CE.second]) *
+  //                       (ScalarType)0.5;
+  //       int a, b;
+  //       InPlaneIdx(n, a, b);
+  //       int c = (std::fabs(Geo::Dot(InPlaneDir(f, a), Ed)) <=
+  //                std::fabs(Geo::Dot(InPlaneDir(f, b), Ed)))
+  //                   ? a
+  //                   : b;
+  //       CoordType D0 = InPlaneDir(f, c);
+  //       // away from the concave edge (into the volume)
+  //       if (Geo::Dot(D0, Bary[f] - Mid) < 0)
+  //         D0 = D0 * (ScalarType)-1;
+  //       NumWalks++;
+  //       std::vector<int> WalkF(1, f);
+  //       Walk(n, Bary[f], D0, [&](int m, const CoordType &) {
+  //         WalkF.push_back(Field::FrameFieldM3Graph::ElemOfNode(m));
+  //         return true;
+  //       });
+  //       // the edges of the faces of the walk (not on the surface)
+  //       std::map<int, std::vector<std::pair<int, ScalarType>>> EAdj;
+  //       std::set<std::pair<int, int>> StripE;
+  //       for (int g : WalkF) {
+  //         const std::vector<int> &T = Faces[g];
+  //         for (int j = 0; j < 3; j++) {
+  //           std::pair<int, int> E = Key(T[j], T[(j + 1) % 3]);
+  //           if ((SurfE.count(E) > 0) || !StripE.insert(E).second)
+  //             continue;
+  //           ScalarType L = (VertPos[E.first] - VertPos[E.second]).Norm();
+  //           EAdj[E.first].push_back(std::make_pair(E.second, L));
+  //           EAdj[E.second].push_back(std::make_pair(E.first, L));
+  //         }
+  //       }
+  //       // the ends: of the last face, in EndVerts, not on the chain
+  //       std::set<int> Targets;
+  //       for (int v : Faces[WalkF.back()])
+  //         if ((EndVerts.count(v) > 0) && (ChainV.count(v) == 0))
+  //           Targets.insert(v);
+  //       if (Targets.empty()) {
+  //         NumNoEnd++;
+  //         continue;
+  //       }
+  //       // shortest path from the two vertices of the concave edge
+  //       std::map<int, ScalarType> Dist;
+  //       std::map<int, int> Prev;
+  //       typedef std::pair<ScalarType, int> QE;
+  //       std::priority_queue<QE, std::vector<QE>, std::greater<QE>> Q;
+  //       for (int v : {CE.first, CE.second}) {
+  //         Dist[v] = 0;
+  //         Prev[v] = -1;
+  //         Q.push(QE(0, v));
+  //       }
+  //       int End = -1;
+  //       while (!Q.empty()) {
+  //         QE Top = Q.top();
+  //         Q.pop();
+  //         int v = Top.second;
+  //         if (Top.first > Dist[v])
+  //           continue;
+  //         if (Targets.count(v) > 0) {
+  //           End = v;
+  //           break;
+  //         }
+  //         for (auto &W : EAdj[v]) {
+  //           // (never back on the chain)
+  //           if (ChainV.count(W.first) > 0)
+  //             continue;
+  //           ScalarType Dn = Dist[v] + W.second;
+  //           if ((Dist.count(W.first) == 0) || (Dn < Dist[W.first])) {
+  //             Dist[W.first] = Dn;
+  //             Prev[W.first] = v;
+  //             Q.push(QE(Dn, W.first));
+  //           }
+  //         }
+  //       }
+  //       if (End < 0) {
+  //         NumNoEnd++;
+  //         continue;
+  //       }
+  //       std::vector<std::pair<int, int>> Line;
+  //       for (int v = End; Prev[v] >= 0; v = Prev[v])
+  //         Line.push_back(Key(v, Prev[v]));
+  //       if (Line.empty())
+  //         continue;
+  //       std::vector<std::pair<int, int>> SortedL = Line;
+  //       std::sort(SortedL.begin(), SortedL.end());
+  //       if (!Seen.insert(SortedL).second)
+  //         continue;
+  //       Paths.push_back(Line);
+  //       PathLabel.push_back(BL.first);
+  //     }
+  //   }
+  //   std::cout << "Switch paths from the concave chains: " << Paths.size()
+  //             << " paths (" << NumWalks << " walks from " << ByLabel.size()
+  //             << " concave labels, " << NumNoEnd << " without an end)"
+  //             << std::endl;
+  // }
+
+  // (helper) SAMPLES ALONG A CURVE (its edges, open or closed, one or more
+  // components): K regular positions by arc length (at least MinPer, one
+  // every Step average edge lengths AvgE), the closest edge to each
+  std::set<std::pair<int, int>>
+  SampleCurve(const std::set<std::pair<int, int>> &CurveE, const int MinPer,
+              const ScalarType Step, const ScalarType AvgE) const {
+    std::set<std::pair<int, int>> Chosen;
+    if (CurveE.empty())
+      return Chosen;
+    std::map<int, std::vector<int>> Adj;
+    for (auto &E : CurveE) {
+      Adj[E.first].push_back(E.second);
+      Adj[E.second].push_back(E.first);
+    }
+    // the arc length at each vertex (depth first from an end, the
+    // components one after the other)
+    std::map<int, ScalarType> S;
+    ScalarType Len = 0;
+    std::set<int> Vis;
+    while (Vis.size() < Adj.size()) {
+      int Start = -1;
+      for (auto &A : Adj)
+        if ((Vis.count(A.first) == 0) && (A.second.size() == 1)) {
+          Start = A.first;
+          break;
+        }
+      if (Start < 0)
+        for (auto &A : Adj)
+          if (Vis.count(A.first) == 0) {
+            Start = A.first;
+            break;
+          }
+      std::vector<std::pair<int, int>> Stack(1, std::make_pair(Start, -1));
+      while (!Stack.empty()) {
+        int v = Stack.back().first, From = Stack.back().second;
+        Stack.pop_back();
+        if (!Vis.insert(v).second)
+          continue;
+        S[v] = (From < 0) ? Len : S[From] + (VertPos[v] - VertPos[From]).Norm();
+        Len = std::max(Len, S[v]);
+        for (int w : Adj[v])
+          if (Vis.count(w) == 0)
+            Stack.push_back(std::make_pair(w, v));
+      }
+    }
+    const int K = std::max(
+        MinPer, (int)std::ceil(Len / std::max(Step * AvgE, (ScalarType)1e-12)));
+    for (int i = 0; i < K; i++) {
+      ScalarType Target = (Len * (i + (ScalarType)0.5)) / K;
+      ScalarType BestD = std::numeric_limits<ScalarType>::max();
+      std::pair<int, int> BestE(-1, -1);
+      for (auto &E : CurveE) {
+        ScalarType Dj = std::fabs((S[E.first] + S[E.second]) / 2 - Target);
+        if (Dj < BestD) {
+          BestD = Dj;
+          BestE = E;
+        }
+      }
+      if (BestE.first >= 0)
+        Chosen.insert(BestE);
+    }
+    return Chosen;
+  }
+
+  // (helper) THE SWITCH LINES OF ONE WALK: from node n leaving the edge CE
+  // (concave or singular) along its in plane direction most perpendicular
+  // to CE, away from it; on the edges of the faces of the walk (not on the
+  // surface, SurfE; never through AvoidV, the own curve) the shortest
+  // paths from CE to: a vertex of LastEnds on the last face of the walk
+  // (surface, singular) and the closest vertex of MidEnds (singular) met
+  // on the faces of the walk. Lines: the edge polylines found (0, 1 or 2)
+  void LinesOfWalk(const int n, const std::pair<int, int> &CE,
+                   const std::set<int> &LastEnds, const std::set<int> &MidEnds,
+                   const std::set<int> &AvoidV,
+                   const std::set<std::pair<int, int>> &SurfE,
+                   std::vector<std::vector<std::pair<int, int>>> &Lines) const {
+    auto Key = [](int a, int b) {
+      return std::make_pair(std::min(a, b), std::max(a, b));
+    };
+    const int f = Field::FrameFieldM3Graph::ElemOfNode(n);
+    CoordType Ed = VertPos[CE.second] - VertPos[CE.first];
+    Ed.Normalize();
+    CoordType Mid = (VertPos[CE.first] + VertPos[CE.second]) * (ScalarType)0.5;
+    int a, b;
+    InPlaneIdx(n, a, b);
+    int c = (std::fabs(Geo::Dot(InPlaneDir(f, a), Ed)) <=
+             std::fabs(Geo::Dot(InPlaneDir(f, b), Ed)))
+                ? a
+                : b;
+    CoordType D0 = InPlaneDir(f, c);
+    // away from the edge (oriented, M6)
+    if (Geo::Dot(D0, Bary[f] - Mid) < 0)
+      D0 = D0 * (ScalarType)-1;
+    std::vector<int> WalkF(1, f);
+    Walk(n, Bary[f], D0, [&](int m, const CoordType &) {
+      WalkF.push_back(Field::FrameFieldM3Graph::ElemOfNode(m));
+      return true;
+    });
+    // the edges of the faces of the walk (not on the surface)
+    std::map<int, std::vector<std::pair<int, ScalarType>>> EAdj;
+    std::set<std::pair<int, int>> StripE;
+    std::set<int> StripV;
+    for (int g : WalkF) {
+      const std::vector<int> &T = Faces[g];
+      for (int j = 0; j < 3; j++) {
+        StripV.insert(T[j]);
+        std::pair<int, int> E = Key(T[j], T[(j + 1) % 3]);
+        if ((SurfE.count(E) > 0) || !StripE.insert(E).second)
+          continue;
+        ScalarType L = (VertPos[E.first] - VertPos[E.second]).Norm();
+        EAdj[E.first].push_back(std::make_pair(E.second, L));
+        EAdj[E.second].push_back(std::make_pair(E.first, L));
+      }
+    }
+    // shortest paths from the two vertices of CE (all the strip)
+    std::map<int, ScalarType> Dist;
+    std::map<int, int> Prev;
+    typedef std::pair<ScalarType, int> QE;
+    std::priority_queue<QE, std::vector<QE>, std::greater<QE>> Q;
+    for (int v : {CE.first, CE.second}) {
+      Dist[v] = 0;
+      Prev[v] = -1;
+      Q.push(QE(0, v));
+    }
+    while (!Q.empty()) {
+      QE Top = Q.top();
+      Q.pop();
+      int v = Top.second;
+      if (Top.first > Dist[v])
+        continue;
+      // (an end is not crossed: the line stops there)
+      if ((v != CE.first) && (v != CE.second) &&
+          ((LastEnds.count(v) > 0) || (MidEnds.count(v) > 0)))
+        continue;
+      for (auto &W : EAdj[v]) {
+        if (AvoidV.count(W.first) > 0)
+          continue;
+        ScalarType Dn = Dist[v] + W.second;
+        if ((Dist.count(W.first) == 0) || (Dn < Dist[W.first])) {
+          Dist[W.first] = Dn;
+          Prev[W.first] = v;
+          Q.push(QE(Dn, W.first));
+        }
+      }
+    }
+    auto Closest = [&](const std::set<int> &Cand) {
+      int Best = -1;
+      ScalarType BestD = std::numeric_limits<ScalarType>::max();
+      for (int v : Cand)
+        if ((Dist.count(v) > 0) && (Dist[v] > 0) && (Dist[v] < BestD)) {
+          BestD = Dist[v];
+          Best = v;
+        }
+      return Best;
+    };
+    auto LineTo = [&](int End) {
+      std::vector<std::pair<int, int>> Line;
+      for (int v = End; Prev[v] >= 0; v = Prev[v])
+        Line.push_back(Key(v, Prev[v]));
+      if (!Line.empty())
+        Lines.push_back(Line);
+    };
+    // the end of the walk (last face)
+    std::set<int> LastC;
+    for (int v : Faces[WalkF.back()])
+      if ((LastEnds.count(v) > 0) && (AvoidV.count(v) == 0))
+        LastC.insert(v);
+    int E1 = Closest(LastC);
+    if (E1 >= 0)
+      LineTo(E1);
+    // the closest singular vertex met
+    std::set<int> MidC;
+    for (int v : StripV)
+      if ((MidEnds.count(v) > 0) && (AvoidV.count(v) == 0))
+        MidC.insert(v);
+    int E2 = Closest(MidC);
+    if ((E2 >= 0) && (E2 != E1))
+      LineTo(E2);
+  }
+
+  // SWITCH PATHS FROM THE FEATURES (precomputed switch lines, taken whole
+  // or not at all by the solve), from points sampled along each concave
+  // chain and each singular curve (SampleCurve: at least MinPer per curve,
+  // one every Step average edge lengths): the walks of the sheets leaving
+  // them (LinesOfWalk: the in plane direction perpendicular to the curve,
+  // away from it) and the lines along them to the surface, to the
+  // singularities met and between singularities: concave -> surface,
+  // concave -> singularity, singularity -> surface, singularity ->
+  // singularity (of another curve). SingCurves: the singular polylines
+  // (edges); SurfE: the surface edges. Paths: the edge polylines (no
+  // duplicates); PathLabel: the concave label, or -1 - the singular curve
+  void SwitchPathsFromFeatures(
+      const std::vector<std::vector<std::pair<int, int>>> &SingCurves,
+      const std::set<std::pair<int, int>> &SurfE, const int MinPer,
+      const ScalarType Step,
+      std::vector<std::vector<std::pair<int, int>>> &Paths,
+      std::vector<int> &PathLabel,
+      // the singular curve where each path ends (-1: the surface)
+      std::vector<int> *PathEndCurve = nullptr) const {
+    Paths.clear();
+    PathLabel.clear();
+    if (PathEndCurve != nullptr)
+      PathEndCurve->clear();
+    auto Key = [](int a, int b) {
+      return std::make_pair(std::min(a, b), std::max(a, b));
+    };
+    ScalarType AvgE = 0;
+    size_t NumE = 0;
+    for (const std::vector<int> &T : Faces)
+      for (int j = 0; j < 3; j++) {
+        AvgE += (VertPos[T[j]] - VertPos[T[(j + 1) % 3]]).Norm();
+        NumE++;
+      }
+    AvgE = (NumE > 0) ? AvgE / NumE : 1;
+    std::set<int> SurfV, SingV;
+    for (auto &E : SurfE) {
+      SurfV.insert(E.first);
+      SurfV.insert(E.second);
+    }
+    for (auto &L : SingCurves)
+      for (auto &E : L) {
+        SingV.insert(E.first);
+        SingV.insert(E.second);
+      }
+    std::set<int> LastEnds = SurfV;
+    LastEnds.insert(SingV.begin(), SingV.end());
+    // the singular curve of each singular vertex
+    std::map<int, int> VertCurve;
+    for (size_t c = 0; c < SingCurves.size(); c++)
+      for (auto &E : SingCurves[c]) {
+        VertCurve[E.first] = (int)c;
+        VertCurve[E.second] = (int)c;
+      }
+    // the end of a line (ordered from its end, LinesOfWalk): the vertex of
+    // the first edge not in the second (one edge: the singular one not of
+    // the start curve)
+    auto EndCurveOf = [&](const std::vector<std::pair<int, int>> &Line,
+                          const int Label) {
+      int Own = (Label < 0) ? (-1 - Label) : -1;
+      std::vector<int> Cand;
+      if (Line.size() > 1) {
+        for (int v : {Line[0].first, Line[0].second})
+          if ((v != Line[1].first) && (v != Line[1].second))
+            Cand.push_back(v);
+      } else {
+        Cand.push_back(Line[0].first);
+        Cand.push_back(Line[0].second);
+      }
+      for (int v : Cand) {
+        auto It = VertCurve.find(v);
+        if ((It != VertCurve.end()) && ((Line.size() > 1) || (It->second != Own)))
+          return It->second;
+      }
+      return -1;
+    };
+    std::set<std::vector<std::pair<int, int>>> Seen;
+    int NumWalks = 0, NumConc = 0, NumSing = 0;
+    auto AddLines = [&](std::vector<std::vector<std::pair<int, int>>> &Lines,
+                        const int Label, int &Count) {
+      for (auto &Line : Lines) {
+        std::vector<std::pair<int, int>> SortedL = Line;
+        std::sort(SortedL.begin(), SortedL.end());
+        if (!Seen.insert(SortedL).second)
+          continue;
+        Paths.push_back(Line);
+        PathLabel.push_back(Label);
+        if (PathEndCurve != nullptr)
+          PathEndCurve->push_back(EndCurveOf(Line, Label));
+        Count++;
+      }
+    };
+    // FROM THE CONCAVE CHAINS (the concave nodes by label, their concave
+    // edge: the exit label of their face)
+    std::map<int, std::vector<std::pair<int, std::pair<int, int>>>> ByLabel;
+    for (size_t i = 0; i < G.NodesOnConcaveE.size(); i++) {
+      if (i >= G.NodesOnConcaveELabel.size())
+        continue;
+      int n = G.NodesOnConcaveE[i];
+      if (!Usable(n))
+        continue;
+      const std::vector<int> &T = Faces[Field::FrameFieldM3Graph::ElemOfNode(n)];
+      for (int k = 0; k < 3; k++)
+        if (G.IsExitLabel(n, k)) {
+          ByLabel[G.NodesOnConcaveELabel[i]].push_back(
+              std::make_pair(n, Key(T[k], T[(k + 1) % 3])));
+          break;
+        }
+    }
+    // (ONLY FROM THE SINGULAR CURVES: the paths from the concave chains not
+    // made, a foil matching a concave feature does not switch along it;
+    // FromConcave true to have them again)
+    const bool FromConcave = false;
+    for (auto &BL : ByLabel) {
+      if (!FromConcave)
+        break;
+      std::set<std::pair<int, int>> ChainE;
+      std::set<int> ChainV;
+      for (auto &NE : BL.second) {
+        ChainE.insert(NE.second);
+        ChainV.insert(NE.second.first);
+        ChainV.insert(NE.second.second);
+      }
+      std::set<std::pair<int, int>> Chosen =
+          SampleCurve(ChainE, MinPer, Step, AvgE);
+      for (auto &NE : BL.second) {
+        if (Chosen.count(NE.second) == 0)
+          continue;
+        NumWalks++;
+        std::vector<std::vector<std::pair<int, int>>> Lines;
+        LinesOfWalk(NE.first, NE.second, LastEnds, SingV, ChainV, SurfE,
+                    Lines);
+        AddLines(Lines, BL.first, NumConc);
+      }
+    }
+    // FROM THE SINGULAR CURVES (the nodes of the faces around a sampled
+    // singular edge, walking perpendicular to it)
+    std::map<std::pair<int, int>, std::vector<int>> EF;
+    for (size_t f = 0; f < Faces.size(); f++)
+      for (int j = 0; j < 3; j++)
+        EF[Key(Faces[f][j], Faces[f][(j + 1) % 3])].push_back((int)f);
+    for (size_t c = 0; c < SingCurves.size(); c++) {
+      std::set<std::pair<int, int>> CurveE;
+      std::set<int> CurveV;
+      for (auto &E : SingCurves[c]) {
+        CurveE.insert(Key(E.first, E.second));
+        CurveV.insert(E.first);
+        CurveV.insert(E.second);
+      }
+      std::set<std::pair<int, int>> Chosen =
+          SampleCurve(CurveE, MinPer, Step, AvgE);
+      for (auto &E : Chosen) {
+        auto It = EF.find(E);
+        if (It == EF.end())
+          continue;
+        for (int f : It->second)
+          for (int d = 0; d < 3; d++) {
+            int n = Field::FrameFieldM3Graph::NodeOfElemDir(f, d);
+            if (!Usable(n))
+              continue;
+            NumWalks++;
+            std::vector<std::vector<std::pair<int, int>>> Lines;
+            LinesOfWalk(n, E, LastEnds, SingV, CurveV, SurfE, Lines);
+            AddLines(Lines, -1 - (int)c, NumSing);
+          }
+      }
+    }
+    std::cout << "Switch paths: " << Paths.size() << " (" << NumConc
+              << " from " << ByLabel.size() << " concave labels, " << NumSing
+              << " from " << SingCurves.size() << " singular curves; "
+              << NumWalks << " walks)" << std::endl;
   }
 
   // MEASURE (debug): how far the switches of a solution (pairs of nodes,

@@ -77,7 +77,18 @@ private:
       const std::vector<int> &Corners, int SmoothSteps,
       const bool KeepHoles = true,
       const std::vector<Geo::Point3<ScalarType>> *RestPos = nullptr,
-      const std::vector<std::pair<int, int>> *LineE = nullptr) {
+      const std::vector<std::pair<int, int>> *LineE = nullptr,
+      // NO CRUSHED TETRAS: the tet mesh (Tetra, its rest positions TetPos)
+      // and the tet vertex of each vertex here (JoinedToTet, -1 none): a
+      // step of a vertex that makes one of its tetras smaller than
+      // MinVolRatio times its rest volume (or inverted) is halved, up to
+      // undone (the other tet vertices at their rest positions)
+      const std::vector<std::vector<int>> *Tetra = nullptr,
+      const std::vector<Geo::Point3<ScalarType>> *TetPos = nullptr,
+      const std::vector<int> *JoinedToTet = nullptr,
+      const ScalarType MinVolRatio = (ScalarType)0.2,
+      // the foil of each face (for the CORNERS OF THE FOILS, see below)
+      const std::vector<int> *FaceFoil = nullptr) {
 
     // TAUBIN smoothing instead of the plain laplacian: the laplacian shrinks
     // the surface, a narrow loop (a foil folding on itself) collapses and
@@ -239,6 +250,30 @@ private:
     Geo::TriangleSpatialIndex<ScalarType> TriGrid;
     TriGrid.Init(ReprojectV, ReprojectFaces);
 
+    // THE CORNERS by position with a tolerance (the exact test above missed
+    // them when the positions of the tet mesh differ a little from the
+    // surface ones, and once moved by a step they were not found again at
+    // the next call): a vertex at the corner now or at rest (OrigPos) is a
+    // corner, kept exactly at the corner of the surface
+    std::map<int, Geo::Point3<ScalarType>> CornerTarget;
+    {
+      const ScalarType Tol = TriGrid.bbox.Diag() * (ScalarType)1e-5;
+      for (size_t i = 0; i < Corners.size(); i++) {
+        if ((Corners[i] < 0) || (Corners[i] >= (int)ReprojectV.size()))
+          continue;
+        const Geo::Point3<ScalarType> &C = ReprojectV[Corners[i]];
+        for (size_t v = 0; v < NonManifV.size(); v++)
+          if (((NonManifV[v] - C).Norm() < Tol) ||
+              ((OrigPos[v] - C).Norm() < Tol)) {
+            CornerIdxSet.insert((int)v);
+            FeatureIdxSet.erase((int)v);
+            CornerTarget[(int)v] = C;
+            NonManifV[v] = C;
+          }
+      }
+      PrevPos = NonManifV;
+    }
+
     // get the ones to be reprojected
     std::vector<size_t> BorderV;
     Geo::getBorderVertNonManifMesh(NonManifFaces, BorderV);
@@ -273,6 +308,50 @@ private:
             break;
           }
       }
+    }
+    // CORNERS OF THE FOILS: a feature vertex where the border of a foil
+    // leaves the feature (one of its border edges there not along a
+    // feature) is a corner of the foil: fixed, it does not slide along the
+    // feature (the mesh corners are fixed already)
+    if ((FaceFoil != nullptr) && (FaceFoil->size() == NonManifFaces.size())) {
+      ScalarType Tol = TriGrid.bbox.Diag() * (ScalarType)1e-5;
+      // an edge along a feature: both ends on features, the midpoint on a
+      // feature segment
+      auto AlongFeature = [&](int A, int B) {
+        if ((FeatureIdxSet.count(A) == 0) && (CornerIdxSet.count(A) == 0))
+          return false;
+        if ((FeatureIdxSet.count(B) == 0) && (CornerIdxSet.count(B) == 0))
+          return false;
+        Geo::Point3<ScalarType> M =
+            (NonManifV[A] + NonManifV[B]) * (ScalarType)0.5;
+        for (size_t j = 0; j < FeatureSegs.size(); j++)
+          if ((Geo::ClosestPoint(FeatureSegs[j], M) - M).Norm() < Tol)
+            return true;
+        return false;
+      };
+      // the border edges of each foil
+      std::map<std::pair<int, std::pair<int, int>>, int> FoilECount;
+      for (size_t f = 0; f < NonManifFaces.size(); f++)
+        for (size_t j = 0; j < NonManifFaces[f].size(); j++) {
+          int V0 = NonManifFaces[f][j];
+          int V1 = NonManifFaces[f][(j + 1) % NonManifFaces[f].size()];
+          FoilECount[std::make_pair(
+              (*FaceFoil)[f],
+              std::make_pair(std::min(V0, V1), std::max(V0, V1)))]++;
+        }
+      int NumFoilCorners = 0;
+      for (const auto &FE : FoilECount) {
+        if (FE.second != 1)
+          continue;
+        int A = FE.first.second.first, B = FE.first.second.second;
+        if (AlongFeature(A, B))
+          continue;
+        // the border leaves the feature at A and/or B
+        for (int X : {A, B})
+          if (FeatureIdxSet.count(X) && CornerIdxSet.insert(X).second)
+            NumFoilCorners++;
+      }
+      (void)NumFoilCorners;
     }
     std::vector<int> FeatureIdxVert(FeatureIdxSet.begin(), FeatureIdxSet.end());
     std::vector<int> CornerIdxVert(CornerIdxSet.begin(), CornerIdxSet.end());
@@ -368,6 +447,50 @@ private:
             (Prev[it->second[0]] + Prev[it->second[1]]) * (ScalarType)0.5;
         Pos[IndexV] = Prev[IndexV] + (Avg - Prev[IndexV]) * w;
       }
+    };
+
+    // NO CRUSHED TETRAS: the tetras of each vertex (by its tet vertex), the
+    // joined vertex of each tet vertex
+    const bool CheckTets = (Tetra != nullptr) && (TetPos != nullptr) &&
+                           (JoinedToTet != nullptr) &&
+                           (JoinedToTet->size() == NonManifV.size());
+    std::vector<std::vector<int>> VertTets;
+    std::map<int, int> TetToJ;
+    if (CheckTets) {
+      VertTets.resize(NonManifV.size());
+      std::map<int, std::vector<int>> TetsOfTV;
+      for (size_t i = 0; i < NonManifV.size(); i++)
+        if ((*JoinedToTet)[i] >= 0)
+          TetToJ[(*JoinedToTet)[i]] = (int)i;
+      for (size_t k = 0; k < Tetra->size(); k++)
+        for (int x : (*Tetra)[k])
+          if (TetToJ.count(x) > 0)
+            VertTets[TetToJ[x]].push_back((int)k);
+    }
+    // the volume of tetra k: the vertices here at their current position,
+    // the others at rest (Rest: all at rest)
+    auto TetVol = [&](int k, bool Rest) {
+      const std::vector<int> &T = (*Tetra)[k];
+      Geo::Point3<ScalarType> P[4];
+      for (int a = 0; a < 4; a++) {
+        std::map<int, int>::const_iterator It = TetToJ.find(T[a]);
+        P[a] = (!Rest && (It != TetToJ.end())) ? NonManifV[It->second]
+                                               : (*TetPos)[T[a]];
+      }
+      return Geo::Dot(P[1] - P[0], Geo::Cross(P[2] - P[0], P[3] - P[0])) /
+             (ScalarType)6;
+    };
+    // a vertex is fine if none of its tetras is crushed or inverted
+    auto TetsOk = [&](int i) {
+      for (int k : VertTets[i]) {
+        ScalarType V0 = TetVol(k, true);
+        if (V0 == 0)
+          continue;
+        ScalarType V = TetVol(k, false);
+        if (V / V0 < MinVolRatio)
+          return false;
+      }
+      return true;
     };
 
     for (size_t s = 0; s < SmoothSteps; s++) {
@@ -466,9 +589,44 @@ private:
       }
 
       // put back corners on original positions
+      // for (size_t i = 0; i < CornerIdxVert.size(); i++) {
+      //   int IndexV = CornerIdxVert[i];
+      //   NonManifV[IndexV] = PrevPos[IndexV];
+      // }
+      // (exactly at the corner of the surface)
       for (size_t i = 0; i < CornerIdxVert.size(); i++) {
         int IndexV = CornerIdxVert[i];
-        NonManifV[IndexV] = PrevPos[IndexV];
+        auto It =
+            CornerTarget.find(IndexV);
+        NonManifV[IndexV] =
+            (It != CornerTarget.end()) ? It->second : PrevPos[IndexV];
+      }
+
+      // NO CRUSHED TETRAS: the step of a vertex halved (up to undone) while
+      // one of its tetras is too small or inverted
+      if (CheckTets) {
+        int NumHalved = 0, NumUndone = 0;
+        for (size_t i = 0; i < NonManifV.size(); i++) {
+          if (VertTets[i].empty() || TetsOk((int)i))
+            continue;
+          Geo::Point3<ScalarType> Target = NonManifV[i];
+          bool Ok = false;
+          for (int h = 1; (h <= 4) && !Ok; h++) {
+            ScalarType w = std::pow((ScalarType)0.5, (ScalarType)h);
+            NonManifV[i] = StepPos[i] + (Target - StepPos[i]) * w;
+            Ok = TetsOk((int)i);
+          }
+          if (Ok)
+            NumHalved++;
+          else {
+            NonManifV[i] = StepPos[i];
+            NumUndone++;
+          }
+        }
+        if ((NumHalved + NumUndone) > 0)
+          std::cout << "** Smooth: " << NumHalved << " steps halved, "
+                    << NumUndone << " undone (tetras crushed) **"
+                    << std::endl;
       }
     }
   }
@@ -485,13 +643,21 @@ public:
               const std::vector<Geo::Point3<ScalarType>> *OrigVertPos = nullptr,
               const std::vector<std::vector<int>> *FoilVertOriginalIdx =
                   nullptr,
-              const std::vector<std::pair<int, int>> *TetLineE = nullptr) {
+              const std::vector<std::pair<int, int>> *TetLineE = nullptr,
+              // the tet mesh: no tetra crushed by the smoothing (see
+              // SmoothReprojectSubMeshes), the rest positions OrigVertPos
+              const std::vector<std::vector<int>> *Tetra = nullptr,
+              const ScalarType MinVolRatio = (ScalarType)0.2) {
 
     // concatenate to a single surface
     std::vector<Geo::Point3<ScalarType>> NonManifV;
     std::vector<std::vector<int>> NonManifFaces;
     AppendMeshes<ScalarType>(NonManifV, NonManifFaces, FoilVertices, FoilFaces);
     RemoveDuplicatedVert(NonManifV, NonManifFaces);
+    // the foil of each face (appended in order)
+    std::vector<int> FaceFoil;
+    for (size_t i = 0; i < FoilFaces.size(); i++)
+      FaceFoil.insert(FaceFoil.end(), FoilFaces[i].size(), (int)i);
 
     std::map<Geo::Point3<ScalarType>, int> PosIdxMap;
     for (size_t i = 0; i < NonManifV.size(); i++)
@@ -542,10 +708,37 @@ public:
     // SmoothReprojectSubMeshes(NonManifV, NonManifFaces, ReprojectV,
     //                          ReprojectFaces, FeatureE, Corners, SmoothSteps,
     //                          KeepHoles, RestPos.empty() ? nullptr : &RestPos);
-    SmoothReprojectSubMeshes(NonManifV, NonManifFaces, ReprojectV,
-                             ReprojectFaces, FeatureE, Corners, SmoothSteps,
-                             KeepHoles, RestPos.empty() ? nullptr : &RestPos,
-                             LineE.empty() ? nullptr : &LineE);
+    // the tet vertex of each joined vertex (for the tetras not crushed)
+    std::vector<int> JoinedToTet;
+    if ((Tetra != nullptr) && (OrigVertPos != nullptr) &&
+        (FoilVertOriginalIdx != nullptr) &&
+        (FoilVertOriginalIdx->size() == FoilVertices.size())) {
+      JoinedToTet.assign(NonManifV.size(), -1);
+      for (size_t i = 0; i < FoilVertices.size(); i++)
+        for (size_t j = 0; (j < FoilVertices[i].size()) &&
+                           (j < (*FoilVertOriginalIdx)[i].size());
+             j++) {
+          typename std::map<Geo::Point3<ScalarType>, int>::iterator it =
+              PosIdxMap.find(FoilVertices[i][j]);
+          if (it != PosIdxMap.end())
+            JoinedToTet[it->second] = (*FoilVertOriginalIdx)[i][j];
+        }
+    }
+    // SmoothReprojectSubMeshes(NonManifV, NonManifFaces, ReprojectV,
+    //                          ReprojectFaces, FeatureE, Corners, SmoothSteps,
+    //                          KeepHoles, RestPos.empty() ? nullptr : &RestPos,
+    //                          LineE.empty() ? nullptr : &LineE);
+    SmoothReprojectSubMeshes(
+        NonManifV, NonManifFaces, ReprojectV, ReprojectFaces, FeatureE,
+        Corners, SmoothSteps, KeepHoles, RestPos.empty() ? nullptr : &RestPos,
+        LineE.empty() ? nullptr : &LineE,
+        JoinedToTet.empty() ? nullptr : Tetra,
+        JoinedToTet.empty() ? nullptr : OrigVertPos,
+        JoinedToTet.empty() ? nullptr : &JoinedToTet, MinVolRatio);
+    // (the corners of the foils on the features NOT fixed: only the corners
+    // of the original mesh are, on a feature they slide along it)
+    // JoinedToTet.empty() ? nullptr : &JoinedToTet, MinVolRatio, &FaceFoil);
+    (void)FaceFoil;
 
     // copy back positions
     for (size_t i = 0; i < FoilVertices.size(); i++)

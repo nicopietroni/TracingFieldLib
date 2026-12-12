@@ -117,6 +117,12 @@ public:
     ScalarType MinDist = 0.05;
     // strips ending on the vertices where chains meet or end
     bool TaperAtEnds = true;
+    // two triangles are coplanar (overlap tested in 2D) if every vertex of
+    // each is closer than this (fraction of the diagonal of the surface) to
+    // the plane of the other: the round-off of the coordinates scales with
+    // the model, not with the triangles (one tolerance for both the
+    // intersection and the closeness tests)
+    ScalarType CoplanarTol = (ScalarType)1e-6;
   };
   Param P;
 
@@ -150,6 +156,10 @@ public:
   static int LabelOfMarker(const int M) { return M - 100; }
 
 private:
+  // the coplanarity tolerance (absolute: CoplanarTol times the diagonal of
+  // the surface, set by Build; 0 before: relative to the triangles)
+  ScalarType CopEps = 0;
+
   struct EdgeInfo {
     int a = -1, b = -1;
     int F[2] = {-1, -1};
@@ -171,6 +181,10 @@ private:
     // (debug) the surface hit along the direction made it too short (below
     // the min width) already before the conflicts
     bool RayKilled = false;
+    // >= 0: this strip vertex is the one of a corner of the same strip (its
+    // offset would cross the bisector plane of that corner: it shares the
+    // corner vertex instead)
+    int Alias = -1;
   };
   struct StripTri {
     // a, b: the concave edge; SV: the strip vertices used (-1 none)
@@ -191,6 +205,9 @@ private:
   // index of a strip vertex in Vert: the surface vertex if tapered or too
   // close (-1 for a middle vertex too close: no triangle)
   int VIdx(const int k) const {
+    // the corner vertex it shares (aliases are never chained)
+    if (SVerts[k].Alias >= 0)
+      return VIdx(SVerts[k].Alias);
     const StripVert &S = SVerts[k];
     if (S.Taper || (S.W < P.MinWidth * S.L))
       return S.v;
@@ -245,6 +262,13 @@ private:
     if (TB) {
       Out.push_back({T.a, T.b, A});
       OutSV.push_back({T.SV0});
+      return;
+    }
+    // one end shares the corner vertex of the other (alias): the quad
+    // collapses to the triangle a, b, A
+    if (A == B) {
+      Out.push_back({T.a, T.b, A});
+      OutSV.push_back({T.SV0, T.SV1});
       return;
     }
     // quad a, b, B, A: the shorter diagonal
@@ -445,6 +469,40 @@ public:
   }
 
 public:
+  // COPLANAR: every vertex of each triangle closer than the tolerance to
+  // the plane of the other (CopEps: CoplanarTol times the diagonal of the
+  // surface; before Build 1e-7 of the longest edge, as Intersect did). The
+  // only coplanarity test: Intersect (2D overlap) and TooClose (no flat
+  // tetra) must agree on it
+  bool NearCoplanar(const std::array<int, 3> &IA,
+                    const std::array<int, 3> &IB) const {
+    CoordType PA[3] = {Vert[IA[0]], Vert[IA[1]], Vert[IA[2]]};
+    CoordType PB[3] = {Vert[IB[0]], Vert[IB[1]], Vert[IB[2]]};
+    CoordType NA = Geo::Cross(PA[1] - PA[0], PA[2] - PA[0]);
+    CoordType NB = Geo::Cross(PB[1] - PB[0], PB[2] - PB[0]);
+    ScalarType LNA = NA.Norm(), LNB = NB.Norm();
+    if ((LNA <= 0) || (LNB <= 0))
+      return false;
+    NA = NA / LNA;
+    NB = NB / LNB;
+    ScalarType Tol = CopEps;
+    if (Tol <= 0) {
+      ScalarType L = 0;
+      for (int i = 0; i < 3; i++) {
+        L = std::max(L, (PA[i] - PA[(i + 1) % 3]).Norm());
+        L = std::max(L, (PB[i] - PB[(i + 1) % 3]).Norm());
+      }
+      Tol = (ScalarType)1e-7 * L;
+    }
+    for (int i = 0; i < 3; i++) {
+      if (std::fabs(Geo::Dot(PB[i] - PA[0], NA)) > Tol)
+        return false;
+      if (std::fabs(Geo::Dot(PA[i] - PB[0], NB)) > Tol)
+        return false;
+    }
+    return true;
+  }
+
   // TOO CLOSE (not intersecting, but TetGen would need almost flat tetras
   // between them, and two almost coincident faces would be in the mesh):
   // - a shared edge: the two triangles folded on the same side with an
@@ -462,26 +520,37 @@ public:
     if (Sh.size() == 3)
       return true;
     // coplanar triangles: no flat tetra between them (their overlap, if
-    // any, is found by the intersection test)
-    {
-      CoordType NA = Geo::Cross(Vert[IA[1]] - Vert[IA[0]],
-                                Vert[IA[2]] - Vert[IA[0]]);
-      CoordType NB = Geo::Cross(Vert[IB[1]] - Vert[IB[0]],
-                                Vert[IB[2]] - Vert[IB[0]]);
-      ScalarType LA = NA.Norm(), LB = NB.Norm();
-      if ((LA > 0) && (LB > 0)) {
-        NA = NA / LA;
-        NB = NB / LB;
-        ScalarType Sz = (Vert[IA[1]] - Vert[IA[0]]).Norm() +
-                        (Vert[IB[1]] - Vert[IB[0]]).Norm();
-        bool Cop = (std::fabs(Geo::Dot(NA, NB)) > (ScalarType)0.99996);
-        for (int i = 0; (i < 3) && Cop; i++)
-          Cop = (std::fabs(Geo::Dot(Vert[IB[i]] - Vert[IA[0]], NA)) <=
-                 (ScalarType)1e-6 * Sz);
-        if (Cop)
-          return false;
-      }
-    }
+    // any, is found by the intersection test, with the SAME coplanarity
+    // predicate: before, this test used its own tolerance (normals within
+    // 0.99996, distances within 1e-6 of the edges) and Intersect a smaller
+    // one (1e-7 of the edges): two overlapping triangles in between, e.g.
+    // two pieces of a strip on a remeshed plane (round-off ~1e-7 of the
+    // model), were coplanar here and not there, and one was seen as just
+    // below the other: the overlap was never found and TetGen failed)
+    if (NearCoplanar(IA, IB))
+      return false;
+    // (before)
+    // // coplanar triangles: no flat tetra between them (their overlap, if
+    // // any, is found by the intersection test)
+    // {
+    //   CoordType NA = Geo::Cross(Vert[IA[1]] - Vert[IA[0]],
+    //                             Vert[IA[2]] - Vert[IA[0]]);
+    //   CoordType NB = Geo::Cross(Vert[IB[1]] - Vert[IB[0]],
+    //                             Vert[IB[2]] - Vert[IB[0]]);
+    //   ScalarType LA = NA.Norm(), LB = NB.Norm();
+    //   if ((LA > 0) && (LB > 0)) {
+    //     NA = NA / LA;
+    //     NB = NB / LB;
+    //     ScalarType Sz = (Vert[IA[1]] - Vert[IA[0]]).Norm() +
+    //                     (Vert[IB[1]] - Vert[IB[0]]).Norm();
+    //     bool Cop = (std::fabs(Geo::Dot(NA, NB)) > (ScalarType)0.99996);
+    //     for (int i = 0; (i < 3) && Cop; i++)
+    //       Cop = (std::fabs(Geo::Dot(Vert[IB[i]] - Vert[IA[0]], NA)) <=
+    //              (ScalarType)1e-6 * Sz);
+    //     if (Cop)
+    //       return false;
+    //   }
+    // }
     const ScalarType SinA =
         std::sin(P.MinAngle * (ScalarType)M_PI / (ScalarType)180);
     auto Third = [&](const std::array<int, 3> &T) {
@@ -643,7 +712,10 @@ public:
       CopB &= (std::fabs(dB[i]) <= Eps);
       CopA &= (std::fabs(dA[i]) <= Eps);
     }
-    if (CopA && CopB)
+    // if (CopA && CopB)
+    //   return Coplanar2D(IA, IB, NA, L);
+    // (the same coplanarity predicate as TooClose, see NearCoplanar)
+    if (NearCoplanar(IA, IB))
       return Coplanar2D(IA, IB, NA, L);
     // one triangle entirely on one side of the plane of the other
     bool AllSideB = (PosB && !NegB && (std::fabs(dB[0]) > Eps) &&
@@ -673,6 +745,12 @@ public:
              const std::vector<std::pair<int, int>> &ConcaveE) {
     Vert = SV;
     NumSurfVert = SV.size();
+    // the coplanarity tolerance (see NearCoplanar)
+    {
+      Box3<ScalarType> B;
+      B.Init(SV);
+      CopEps = P.CoplanarTol * B.Diag();
+    }
     Faces.clear();
     Label.clear();
     Dropped.clear();
@@ -1044,6 +1122,106 @@ public:
           S.RayKilled = true;
       }
     }
+    // CORNERS OF A STRIP: each piece of a strip (concave edge a-b) must stay
+    // between the bisector planes of the strip at its two ends. At a vertex
+    // c where the strip goes on (two pieces, mitered) the bisector plane
+    // goes through c with normal t1 + t2 (the unit tangents of the two
+    // concave edges, oriented along the chain): the strip vertex A of the
+    // other end a of a piece, offset along its direction by its width,
+    // must not cross it. If it does (the width is longer than the distance
+    // from the corner: the offsets of the two pieces cross each other, the
+    // strip overlaps itself around the corner) A becomes the strip vertex
+    // of the corner (shared): the piece a-c is the triangle a, c, C and the
+    // piece before a ends on C. No threshold, also for non planar chains;
+    // the corner quads (prolongations, convex corners) are not touched
+    int NumAlias = 0;
+    {
+      // the pieces (edge pieces only) at each strip vertex: (piece, end)
+      std::map<int, std::vector<std::pair<int, int>>> PiecesAt;
+      for (size_t i = 0; i < Pieces.size(); i++) {
+        const StripTri &T = Pieces[i];
+        if (T.Corner || T.Mid)
+          continue;
+        PiecesAt[T.SV0].push_back(std::make_pair((int)i, 0));
+        PiecesAt[T.SV1].push_back(std::make_pair((int)i, 1));
+      }
+      struct AliasCand {
+        ScalarType Ratio; // hit / width: the most crossing first
+        int k, c;
+      };
+      std::vector<AliasCand> Cands;
+      for (auto &PA : PiecesAt) {
+        const int c = PA.first;
+        const StripVert &C = SVerts[c];
+        // a corner where the strip goes on: two pieces, mitered vertex
+        if ((PA.second.size() != 2) || C.FixedDir || C.Taper || (C.v < 0))
+          continue;
+        // the other ends of the two pieces and the tangents towards c
+        int Far[2], FarSV[2];
+        CoordType Tg[2];
+        bool Ok = true;
+        for (int j = 0; j < 2; j++) {
+          const StripTri &T = Pieces[PA.second[j].first];
+          const int End = PA.second[j].second;
+          Far[j] = (End == 0) ? T.b : T.a;
+          FarSV[j] = (End == 0) ? T.SV1 : T.SV0;
+          Tg[j] = SV[C.v] - SV[Far[j]];
+          if (Tg[j].Norm() <= 0)
+            Ok = false;
+          else
+            Tg[j].Normalize();
+        }
+        if (!Ok)
+          continue;
+        // oriented along the chain: t1 = towards c on the first, t2 = away
+        // from c on the second
+        CoordType N = Tg[0] - Tg[1];
+        if (N.Norm() <= 0)
+          continue;
+        N.Normalize();
+        // the far strip vertex of each piece against the bisector plane;
+        // the side of the plane of piece j has the sign of its far vertex
+        for (int j = 0; j < 2; j++) {
+          const int k = FarSV[j];
+          const StripVert &S = SVerts[k];
+          if (S.FixedDir || S.Taper || (S.v < 0) || (S.W <= 0))
+            continue;
+          const ScalarType Side = Geo::Dot(SV[Far[j]] - SV[C.v], N);
+          if (Side == 0)
+            continue;
+          const ScalarType Sg = (Side > 0) ? (ScalarType)1 : (ScalarType)-1;
+          // moving along Dir, the distance to the plane decreases at rate
+          // -Sg * Dir.N: the hit at Side * Sg / (-Sg * Dir.N)
+          const ScalarType Rate = -Sg * Geo::Dot(S.Dir, N);
+          if (Rate <= 0)
+            continue; // moving away from the plane
+          const ScalarType Hit = std::fabs(Side) / Rate;
+          if (Hit < S.W)
+            Cands.push_back({Hit / S.W, k, c});
+        }
+      }
+      // the most crossing first; aliases never chained (a vertex shared by
+      // others keeps its own position, an aliased one is not shared)
+      std::sort(Cands.begin(), Cands.end(),
+                [](const AliasCand &x, const AliasCand &y) {
+                  return x.Ratio < y.Ratio;
+                });
+      std::set<int> IsTarget;
+      for (auto &AC : Cands) {
+        if ((SVerts[AC.k].Alias >= 0) || (SVerts[AC.c].Alias >= 0) ||
+            (IsTarget.count(AC.k) > 0))
+          continue;
+        SVerts[AC.k].Alias = AC.c;
+        IsTarget.insert(AC.c);
+        NumAlias++;
+      }
+    }
+    if (NumAlias > 0)
+      std::cout << "   " << NumAlias
+                << " strip vertices crossing the bisector of a corner of "
+                   "their strip: sharing the corner vertex"
+                << std::endl;
+
     UpdatePositions();
 
     // CONFLICTS: pull back and test again
@@ -1147,15 +1325,31 @@ public:
         for (size_t t2 = t1 + 1; t2 < Tris.size(); t2++) {
           if (!BB[t1].Collide(BB[t2]))
             continue;
+          // if (TriLabel[t1] == TriLabel[t2]) {
+          //   bool Touch = false;
+          //   for (int i = 0; i < 3; i++)
+          //     for (int j = 0; j < 3; j++)
+          //       Touch |= (Tris[t1][i] == Tris[t2][j]);
+          //   if (Touch)
+          //     continue;
+          // }
+          // two triangles of the same strip sharing an edge are consistent
+          // by construction (quad halves, consecutive pieces); sharing only
+          // a vertex they can still overlap (a strip around a corner wider
+          // than the distance from it): tested for the intersection only
+          // (close by construction, not a conflict)
+          bool OnlyCross = false;
           if (TriLabel[t1] == TriLabel[t2]) {
-            bool Touch = false;
+            int NSh = 0;
             for (int i = 0; i < 3; i++)
               for (int j = 0; j < 3; j++)
-                Touch |= (Tris[t1][i] == Tris[t2][j]);
-            if (Touch)
+                NSh += (Tris[t1][i] == Tris[t2][j]) ? 1 : 0;
+            if (NSh >= 2)
               continue;
+            OnlyCross = (NSh == 1);
           }
-          if (Conflict(Tris[t1], Tris[t2])) {
+          if (OnlyCross ? Intersect(Tris[t1], Tris[t2])
+                        : Conflict(Tris[t1], Tris[t2])) {
             Bad[t1] = 1;
             Bad[t2] = 1;
             CurrC[2]++;
@@ -1255,7 +1449,8 @@ public:
               << NumChains << " strips (" << NumCoplanarJoins
               << " corners joined on a plane), " << SVerts.size()
               << " strip vertices (" << NumTaper << " tapered, " << NumRay
-              << " limited by the surface), " << Faces.size()
+              << " limited by the surface, " << NumAlias
+              << " sharing a corner), " << Faces.size()
               << " triangles; " << Round << " rounds of pull back ("
               << NumPulled << " vertices), " << Dropped.size()
               << " triangles dropped (still intersecting), " << NumEmptyPieces

@@ -752,6 +752,55 @@ void ComputeFrameSH(const std::vector<Geo::Point3<ScalarType>> &TetraVertPos,
     TetR[t] = ProjectGN(Map, Target, BestR, GNIter);
   };
 
+  // GLOBAL PROJECTION (independent of the order and of the neighbours):
+  // the closest frame to the SH vector of the tetra, from the best few of
+  // the coarse rotations (and of the given starts), Gauss-Newton from each,
+  // the closest one kept. The first projection by the neighbours (breadth
+  // first, a local Gauss-Newton from the frames already done) depended on
+  // the order of the tetras: two mirror tetras could get different frames
+  // and a symmetric mesh asymmetric singularities
+  auto ProjectGlobal = [&](int t, const std::vector<Mat3> &Starts,
+                           int GNIter) {
+    double nq = Q[t].norm();
+    Vec9 Target =
+        (nq > 1e-12) ? Vec9(Q[t] / nq) : Vec9(Map.ToSH(Mat3::Identity()));
+    // the candidates by their closeness, the best NumBest refined
+    const int NumBest = 4;
+    std::vector<std::pair<double, int>> Rank;
+    std::vector<const Mat3 *> Cand;
+    for (size_t i = 0; i < Coarse.size(); i++)
+      Cand.push_back(&Coarse[i]);
+    for (size_t i = 0; i < Starts.size(); i++)
+      Cand.push_back(&Starts[i]);
+    for (size_t i = 0; i < Cand.size(); i++)
+      Rank.push_back(std::make_pair(-Map.ToSH(*Cand[i]).dot(Target), (int)i));
+    std::partial_sort(Rank.begin(),
+                      Rank.begin() + std::min((int)Rank.size(), NumBest),
+                      Rank.end());
+    double best = -2;
+    Mat3 BestR = Mat3::Identity();
+    for (int k = 0; k < std::min((int)Rank.size(), NumBest); k++) {
+      Mat3 R = ProjectGN(Map, Target, *Cand[Rank[k].second], GNIter);
+      double d = Map.ToSH(R).dot(Target);
+      if (d > best + 1e-12) {
+        best = d;
+        BestR = R;
+      }
+    }
+    TetR[t] = BestR;
+  };
+
+  // first projection: each tetra on its own (global projection), in
+  // parallel, the same result whatever the order
+  // (old: breadth first from the constrained tetras, below commented)
+  for (size_t t = 0; t < NT; t++)
+    if (TetType[t] == 1)
+      ProjectNormal(t);
+  ParallelFor(NT, [&](size_t t) {
+    if (TetType[t] == 0)
+      ProjectGlobal((int)t, std::vector<Mat3>(), 30);
+  });
+  /*
   // first projection: breadth first from the constrained tetras
   std::vector<bool> Done(NT, false);
   std::queue<int> Queue;
@@ -785,6 +834,7 @@ void ComputeFrameSH(const std::vector<Geo::Point3<ScalarType>> &TetraVertPos,
       ProjectFree(t, std::vector<Mat3>(), 30);
       Done[t] = true;
     }
+  */
 
   // STEP 4: MBO REFINEMENT
   // The linear solve relaxes the unit norm of the SH vectors, so the

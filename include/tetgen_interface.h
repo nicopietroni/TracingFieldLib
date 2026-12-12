@@ -289,6 +289,11 @@ public:
     } catch (int Code) {
       std::string E = "TetGen failed: " + ErrorMessage(Code);
       std::cout << "ERROR: " << E << std::endl;
+      // the input that failed saved (surface and constraint triangles with
+      // their markers, full precision) to reproduce it, in the working
+      // folder: tetgen -<switches> tetgen_failed_input.smesh
+      SaveSMesh("tetgen_failed_input.smesh", InV, InF, InMarkers);
+      std::cout << "   (switches -" << Sw << ")" << std::endl;
       if (Msg != nullptr)
         *Msg = E;
       return false;

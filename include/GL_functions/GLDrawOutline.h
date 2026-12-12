@@ -30,15 +30,28 @@
 #include "GLDrawBase.h"
 #include "../point3.h"
 #include <iostream>
+#include <vector>
+#include <cmath>
 
 namespace GLDraw {
 
 template <class ScalarType>
 void DrawOutline(const std::vector<Geo::Point3<ScalarType>> &VertPos,
                  const std::vector<std::vector<int>> &Faces,
-                 ScalarType thickness,ScalarType threshold=0.002) 
+                 ScalarType thickness,ScalarType threshold=0.002,
+                 // clear the depth buffer first: the edges are found on the
+                 // depth of THIS mesh only (otherwise on everything drawn
+                 // before, e.g. lines of a field: points everywhere)
+                 bool ClearDepthFirst=true,
+                 // CREASES: also the edges where the normal jumps by more
+                 // than CreaseAngle degrees on screen (a crease facing the
+                 // viewer has no depth jump: the depth alone misses it,
+                 // e.g. the front of a rim)
+                 bool Creases=true, ScalarType CreaseAngle=40) 
 {
   glPushAttrib(GL_ALL_ATTRIB_BITS);
+  if (ClearDepthFirst)
+    glClear(GL_DEPTH_BUFFER_BIT);
   // Disable color writes to prevent the mesh from being drawn
   glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
 
@@ -136,6 +149,87 @@ void DrawOutline(const std::vector<Geo::Point3<ScalarType>> &VertPos,
     edgeVertices.push_back(objX);
     edgeVertices.push_back(objY);
     edgeVertices.push_back(objZ);
+  }
+
+  // CREASES: the normals of the faces as colors (flat), the pixels where
+  // the normal turns more than CreaseAngle from the right / upper neighbour
+  // (both on the mesh); the color buffer saved and put back
+  if (Creases && (width > 2) && (height > 2)) {
+    std::vector<unsigned char> Saved((size_t)width * height * 4);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, Saved.data());
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+    glDisable(GL_TEXTURE_2D);
+    glShadeModel(GL_FLAT);
+    glBegin(GL_TRIANGLES);
+    for (size_t i = 0; i < Faces.size(); i++) {
+      if (Faces[i].size() < 3)
+        continue;
+      Geo::Point3<ScalarType> N =
+          Geo::Cross(VertPos[Faces[i][1]] - VertPos[Faces[i][0]],
+                     VertPos[Faces[i][2]] - VertPos[Faces[i][0]]);
+      ScalarType L = N.Norm();
+      if (L > 0)
+        N /= L;
+      glColor3f((float)(N.X * 0.5 + 0.5), (float)(N.Y * 0.5 + 0.5),
+                (float)(N.Z * 0.5 + 0.5));
+      for (size_t j = 0; j < Faces[i].size(); j++)
+        glVertex(VertPos[Faces[i][j]]);
+    }
+    glEnd();
+    std::vector<unsigned char> NormBuf((size_t)width * height * 4);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE,
+                 NormBuf.data());
+    // (the depth of this pass, for the positions of the crease pixels)
+    glReadPixels(0, 0, width, height, GL_DEPTH_COMPONENT, GL_FLOAT,
+                 depthBuffer);
+    auto Normal = [&](int x, int y, float &nx, float &ny, float &nz) {
+      const unsigned char *c = &NormBuf[((size_t)y * width + x) * 4];
+      nx = c[0] / 127.5f - 1;
+      ny = c[1] / 127.5f - 1;
+      nz = c[2] / 127.5f - 1;
+      float l = std::sqrt(nx * nx + ny * ny + nz * nz);
+      if (l > 0) {
+        nx /= l;
+        ny /= l;
+        nz /= l;
+      }
+    };
+    const float CosA = (float)std::cos(CreaseAngle * M_PI / 180.0);
+    for (int y = 0; y < height - 1; y++)
+      for (int x = 0; x < width - 1; x++) {
+        float d = depthBuffer[y * width + x];
+        if (d >= 1.0f)
+          continue;
+        float n0x, n0y, n0z;
+        Normal(x, y, n0x, n0y, n0z);
+        bool Edge = false;
+        for (int k = 0; k < 2 && !Edge; k++) {
+          int x1 = x + (k == 0), y1 = y + (k == 1);
+          if (depthBuffer[y1 * width + x1] >= 1.0f)
+            continue;
+          float n1x, n1y, n1z;
+          Normal(x1, y1, n1x, n1y, n1z);
+          Edge = (n0x * n1x + n0y * n1y + n0z * n1z) < CosA;
+        }
+        if (!Edge)
+          continue;
+        GLdouble objX, objY, objZ;
+        gluUnProject((GLdouble)x, (GLdouble)y, (GLdouble)d, modelview,
+                     projection, viewport, &objX, &objY, &objZ);
+        edgeVertices.push_back(objX);
+        edgeVertices.push_back(objY);
+        edgeVertices.push_back(objZ);
+      }
+    // the colors back (window coordinates, no depth)
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glWindowPos2i(viewport[0], viewport[1]);
+    glDrawPixels(width, height, GL_RGBA, GL_UNSIGNED_BYTE, Saved.data());
+    glDepthMask(GL_TRUE);
+    glEnable(GL_DEPTH_TEST);
   }
 
   delete[] depthBuffer; // Free the depth buffer memory

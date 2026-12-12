@@ -930,6 +930,14 @@
 
 class KissatExternal {
 public:
+    // VERBOSE: the commands and the progress of kissat (its "c" lines, the
+    // runs finished / killed) printed; false: only the short summary
+    // (variables, answer, time)
+    static bool &Verbose() {
+        static bool V = false;
+        return V;
+    }
+public:
     struct Result {
         bool sat=false;
         std::vector<int> assignment; // valori 0/1 su variabili reali 0-based
@@ -1084,10 +1092,14 @@ public:
     // out of the first run)
     // AllRc / AllOut (not null): all the runs are waited for (none stopped)
     // and their answers returned
+    // Echo: the progress of the first run printed while it runs (its "c"
+    // lines up to the result, without the final statistics) and, every
+    // HeartbeatSec seconds, the time and the runs still going
     static bool RunPortfolio(const std::vector<std::string>& Cmds, int& rcOut,
                              std::string& outOut, int& WinnerOut,
                              std::vector<int>* AllRc = nullptr,
-                             std::vector<std::string>* AllOut = nullptr)
+                             std::vector<std::string>* AllOut = nullptr,
+                             bool Echo = false, int HeartbeatSec = 5)
     {
         const bool WaitAll = (AllRc != nullptr) && (AllOut != nullptr);
         const int N = (int)Cmds.size();
@@ -1128,8 +1140,29 @@ public:
             Threads.emplace_back([&, i]() {
                 char buf[65536];
                 ssize_t r;
-                while ((r = read(Fds[i], buf, sizeof(buf))) > 0)
+                // (echo of the first run: complete lines, until its result)
+                std::string Line;
+                bool EchoOn = Echo && (i == 0);
+                while ((r = read(Fds[i], buf, sizeof(buf))) > 0) {
                     Outs[i].append(buf, (size_t)r);
+                    if (!EchoOn)
+                        continue;
+                    for (ssize_t k = 0; k < r; k++) {
+                        if (buf[k] != '\n') {
+                            Line.push_back(buf[k]);
+                            continue;
+                        }
+                        if (Line.find("[ result ]") != std::string::npos)
+                            EchoOn = false;
+                        else if ((Line.size() > 1) && (Line[0] == 'c')) {
+                            std::lock_guard<std::mutex> L(M);
+                            std::cout << "  kissat: " << Line << std::endl;
+                        }
+                        Line.clear();
+                        if (!EchoOn)
+                            break;
+                    }
+                }
                 close(Fds[i]);
                 int st = 0;
                 waitpid(Pids[i], &st, 0);
@@ -1137,6 +1170,10 @@ public:
                 std::lock_guard<std::mutex> L(M);
                 Rcs[i] = rc;
                 Finished[i] = 1;
+                if (Echo)
+                    std::cout << "  kissat: run " << i << " finished, exit "
+                              << rc << (WIFSIGNALED(st) ? " (killed)" : "")
+                              << std::endl;
                 if ((rc == 10) || (rc == 20)) {
                     if (Winner < 0) {
                         Winner = i;
@@ -1147,6 +1184,58 @@ public:
                     }
                 }
             });
+        }
+        // (heartbeat: the time and the runs still going; after the answer
+        // the stopped runs are waited for: if they do not end within a
+        // second after the SIGTERM they get a SIGKILL)
+        {
+            auto tStart = std::chrono::steady_clock::now();
+            auto tLast = tStart;
+            auto tWin = tStart;
+            bool HadWinner = false, Killed = false;
+            while (true) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                std::lock_guard<std::mutex> L(M);
+                int Alive = 0;
+                for (int i = 0; i < N; i++)
+                    if ((Pids[i] > 0) && !Finished[i])
+                        Alive++;
+                if (Alive == 0)
+                    break;
+                auto Now = std::chrono::steady_clock::now();
+                if ((Winner >= 0) && !WaitAll) {
+                    if (!HadWinner) {
+                        HadWinner = true;
+                        tWin = Now;
+                        if (Echo)
+                            std::cout << "  kissat: answer from run " << Winner
+                                      << ", waiting for " << Alive
+                                      << " stopped runs" << std::endl;
+                    }
+                    if (!Killed &&
+                        (std::chrono::duration<double>(Now - tWin).count() > 1)) {
+                        Killed = true;
+                        for (int j = 0; j < N; j++)
+                            if ((Pids[j] > 0) && !Finished[j]) {
+                                kill(-Pids[j], SIGKILL);
+                                if (Echo)
+                                    std::cout << "  kissat: run " << j
+                                              << " did not stop: SIGKILL"
+                                              << std::endl;
+                            }
+                    }
+                }
+                if (Echo && (HeartbeatSec > 0) &&
+                    (std::chrono::duration<double>(Now - tLast).count() >=
+                     HeartbeatSec)) {
+                    tLast = Now;
+                    std::cout << "  kissat: "
+                              << (int)std::chrono::duration<double>(Now - tStart)
+                                     .count()
+                              << " s, " << Alive << " of " << N
+                              << " runs still going" << std::endl;
+                }
+            }
         }
         for (auto& T : Threads)
             T.join();
@@ -1422,9 +1511,13 @@ public:
                 cmd += " --time=" + std::to_string(timeLimitSec) + " ";
             cmd += cnfFile;
             // (the messages only of the first run)
-            if (!print_info || (r > 0))
+            // if (!print_info || (r > 0))
+            //     cmd += " 2>/dev/null";
+            // if (print_info)
+            //     std::cout << "Running: " << cmd << std::endl;
+            if (!print_info || !Verbose() || (r > 0))
                 cmd += " 2>/dev/null";
-            if (print_info)
+            if (print_info && Verbose())
                 std::cout << "Running: " << cmd << std::endl;
             Cmds.push_back(cmd);
         }
@@ -1436,8 +1529,25 @@ public:
         const bool BestOf = (score != nullptr) && (numParallel > 1);
         std::vector<int> AllRc;
         std::vector<std::string> AllOut;
+        // RunPortfolio(Cmds, rc, out, Winner, BestOf ? &AllRc : nullptr,
+        //              BestOf ? &AllOut : nullptr);
+        // (with the progress of the first run and a heartbeat)
+        // RunPortfolio(Cmds, rc, out, Winner, BestOf ? &AllRc : nullptr,
+        //              BestOf ? &AllOut : nullptr, print_info, 5);
+        // (the progress only if verbose)
         RunPortfolio(Cmds, rc, out, Winner, BestOf ? &AllRc : nullptr,
-                     BestOf ? &AllOut : nullptr);
+                     BestOf ? &AllOut : nullptr, print_info && Verbose(), 5);
+        // the answer of each run (which ones answered, SAT / UNSAT)
+        if (print_info) {
+            std::cout << "Kissat: answer " << ((rc == 10) ? "SAT" :
+                                               (rc == 20) ? "UNSAT" :
+                                               (rc == 0)  ? "unknown (time limit)"
+                                                          : "error")
+                      << " (exit " << rc << ")";
+            if (Winner >= 0)
+                std::cout << " from run " << Winner;
+            std::cout << std::endl;
+        }
         std::remove(cnfFile.c_str());
         std::cout << "Kissat: run (parse + solve) "
                   << std::chrono::duration<double>(
@@ -1460,7 +1570,9 @@ public:
             return {false,{}};
         }
 
-        if (print_info){
+        // if (print_info){
+        // (the answer only if verbose: the caller reports it)
+        if (print_info && Verbose()){
             if (rc==10) std::cerr << "SAT\n";
             else        std::cerr << "UNSAT\n";
         }

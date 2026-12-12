@@ -115,6 +115,21 @@ public:
     // all the seeds of a concave chain on the same sheet (see
     // SheetSolve_ConstraintsM3::ConcaveChainForbidden)
     bool ConcaveChainOneFoil;
+    // PRECOMPUTED SWITCH PATHS (if the graph has them, AddSwitchPaths):
+    // true: each path whole or not at all; false: the switches only on the
+    // edges of the paths, any part of them (the lines by the switch
+    // topology, if on)
+    bool SwitchPathsWhole = true;
+    // FIXED SWITCH PATHS (FixSwitchPaths): only the paths in FixedSwitchPaths
+    // (indices in the graph's SwitchPaths, e.g. the ones of a SAT solution)
+    // and all of them on; the others off
+    bool FixSwitchPaths = false;
+    std::vector<int> FixedSwitchPaths;
+    // ALLOWED SWITCH PATHS (RestrictSwitchPaths): only the paths in
+    // AllowedSwitchPaths (e.g. the ones connected to the chains traced),
+    // the others as absent
+    bool RestrictSwitchPaths = false;
+    std::vector<int> AllowedSwitchPaths;
 
     bool BorderTangentM3;
     bool SoftBorderTangentM3;
@@ -660,16 +675,47 @@ private:
       SwitchEdgesFromArcs(model);
     if (SwitchEdgeVar.empty())
       return;
+    // (before: sum = 2 y with y binary, lazy: the same integer solutions
+    // but a weak relaxation, an edge alone at 1 with y = 0.5, the bound
+    // stays low and Gurobi does not close the gap)
+    // std::set<int> EndSet(EndVerts.begin(), EndVerts.end());
+    // std::map<int, GRBLinExpr> VertSum;
+    // std::map<int, int> VertStart;
+    // for (auto &E : SwitchEdgeVar) {
+    //   const int On = SwitchEdgeStart.count(E.first) ? 1 : 0;
+    //   for (int v : {E.first.first, E.first.second}) {
+    //     VertSum[v] += E.second;
+    //     VertStart[v] += On;
+    //   }
+    // }
+    // int NumEnd = 0;
+    // for (auto &V : VertSum) {
+    //   if (EndSet.count(V.first) > 0) {
+    //     NumEnd++;
+    //     // (lazy: in the model only when violated)
+    //     GRBConstr CEnd = model.addConstr(V.second <= 1);
+    //     CEnd.set(GRB_IntAttr_Lazy, 1);
+    //     continue;
+    //   }
+    //   GRBVar y = model.addVar(0.0, 1.0, 0, GRB_BINARY);
+    //   if (!WarmVal.empty())
+    //     y.set(GRB_DoubleAttr_Start, (VertStart[V.first] >= 2) ? 1.0 : 0.0);
+    //   GRBConstr CV = model.addConstr(V.second == 2 * y);
+    //   CV.set(GRB_IntAttr_Lazy, 1);
+    // }
+    // NOW: at each vertex (not an end) sum <= 2 and, for each edge e of the
+    // vertex, 2 s_e <= sum (an edge on needs another one on: no end of a
+    // line inside). The same integer solutions (valence 0 or 2) with a
+    // tight relaxation (an edge alone is not feasible even fractional), in
+    // the model from the start (not lazy). At the ends sum <= 1 as before
     std::set<int> EndSet(EndVerts.begin(), EndVerts.end());
     std::map<int, GRBLinExpr> VertSum;
-    std::map<int, int> VertStart;
-    for (auto &E : SwitchEdgeVar) {
-      const int On = SwitchEdgeStart.count(E.first) ? 1 : 0;
+    std::map<int, std::vector<GRBVar>> VertVars;
+    for (auto &E : SwitchEdgeVar)
       for (int v : {E.first.first, E.first.second}) {
         VertSum[v] += E.second;
-        VertStart[v] += On;
+        VertVars[v].push_back(E.second);
       }
-    }
     int NumEnd = 0;
     for (auto &V : VertSum) {
       if (EndSet.count(V.first) > 0) {
@@ -679,15 +725,88 @@ private:
         CEnd.set(GRB_IntAttr_Lazy, 1);
         continue;
       }
-      GRBVar y = model.addVar(0.0, 1.0, 0, GRB_BINARY);
-      if (!WarmVal.empty())
-        y.set(GRB_DoubleAttr_Start, (VertStart[V.first] >= 2) ? 1.0 : 0.0);
-      GRBConstr CV = model.addConstr(V.second == 2 * y);
-      CV.set(GRB_IntAttr_Lazy, 1);
+      model.addConstr(V.second <= 2);
+      for (GRBVar &s : VertVars[V.first])
+        model.addConstr(2 * s <= V.second);
     }
     std::cout << " ** Switch topology: " << SwitchEdgeVar.size() << " edges, "
               << VertSum.size() << " vertices (" << NumEnd
               << " surface / singular)" << std::endl;
+  }
+
+  // PRECOMPUTED SWITCH PATHS (M3Graph.SwitchPaths, built with the graph:
+  // the switch arcs only on their edges, see M3SheetWalks::
+  // ConcaveSwitchPaths): one binary x_P per path, each path whole or not at
+  // all. A path on: every edge of it is a switch edge (c_e >= x_P); an edge
+  // is a switch edge only on a path on (c_e <= sum of the x_P through it).
+  // A path with an edge without switch arcs (nodes disabled, not in the
+  // domain) cannot be on. The lines are clean by construction (from a
+  // concave chain to the surface or a singularity)
+  // void AddSwitchPaths(GRBModel &model) {
+  // (Whole: ExtractParam::SwitchPathsWhole)
+  // void AddSwitchPaths(GRBModel &model, const bool Whole) {
+  // (Fixed: the paths fixed on, the others off; nullptr: free)
+  void AddSwitchPaths(GRBModel &model, const bool Whole,
+                      const std::vector<int> *Fixed = nullptr,
+                      // (only these paths: nullptr all)
+                      const std::vector<int> *Allowed = nullptr) {
+    std::set<int> FixedSet;
+    if (Fixed != nullptr)
+      FixedSet.insert(Fixed->begin(), Fixed->end());
+    std::set<int> AllowedSet;
+    if (Allowed != nullptr)
+      AllowedSet.insert(Allowed->begin(), Allowed->end());
+    if (M3Graph.SwitchPaths.empty())
+      return;
+    if (SwitchEdgeVar.empty() && !DevArcZ.empty())
+      SwitchEdgesFromArcs(model);
+    std::map<std::pair<int, int>, GRBLinExpr> EdgePaths;
+    int NumOn = 0, NumOff = 0;
+    // for (const auto &P : M3Graph.SwitchPaths) {
+    for (size_t pi = 0; pi < M3Graph.SwitchPaths.size(); pi++) {
+      const auto &P = M3Graph.SwitchPaths[pi];
+      // (fixed: only the paths given)
+      if ((Fixed != nullptr) && (FixedSet.count((int)pi) == 0))
+        continue;
+      if ((Allowed != nullptr) && (AllowedSet.count((int)pi) == 0))
+        continue;
+      bool Ok = !P.empty();
+      for (const auto &E : P)
+        if (SwitchEdgeVar.count(E) == 0) {
+          Ok = false;
+          break;
+        }
+      if (!Ok) {
+        NumOff++;
+        continue;
+      }
+      // GRBVar x = model.addVar(0.0, 1.0, 0, GRB_BINARY);
+      // (fixed: on)
+      GRBVar x = model.addVar((Fixed != nullptr) ? 1.0 : 0.0, 1.0, 0,
+                              GRB_BINARY);
+      NumOn++;
+      for (const auto &E : P) {
+        // model.addConstr(SwitchEdgeVar[E] >= x);
+        // (whole: every edge of a path on is a switch edge)
+        // if (ExtrP.SwitchPathsWhole)
+        if (Whole)
+          model.addConstr(SwitchEdgeVar[E] >= x);
+        EdgePaths[E] += x;
+      }
+    }
+    // (the switch edges not on a usable path: off)
+    int NumEdgesOff = 0;
+    for (auto &E : SwitchEdgeVar) {
+      auto It = EdgePaths.find(E.first);
+      if (It == EdgePaths.end()) {
+        model.addConstr(E.second <= 0);
+        NumEdgesOff++;
+      } else
+        model.addConstr(E.second <= It->second);
+    }
+    std::cout << " ** Switch paths: " << NumOn << " usable, " << NumOff
+              << " not usable (an edge without switch arcs), "
+              << NumEdgesOff << " switch edges off a path" << std::endl;
   }
 
   // the switch edges with a switch in the warm start
@@ -719,7 +838,9 @@ private:
       }
       // (lazy: in the model only when violated)
       GRBConstr CUp = model.addConstr(c <= Sum);
-      CUp.set(GRB_IntAttr_Lazy, 1);
+      // CUp.set(GRB_IntAttr_Lazy, 1);
+      // (not lazy: the switch topology rests on it, an edge on without a
+      // switch would be a fake partner of a line end)
       if (!WarmVal.empty())
         c.set(GRB_DoubleAttr_Start, On ? 1.0 : 0.0);
       if (On)
@@ -763,7 +884,9 @@ private:
         On |= SwitchStart[i];
       }
       GRBConstr CUp = model.addConstr(sv <= Sum);
-      CUp.set(GRB_IntAttr_Lazy, 1);
+      // CUp.set(GRB_IntAttr_Lazy, 1);
+      // (not lazy: the switch topology rests on it, an edge on without a
+      // switch would be a fake partner of a line end)
       const std::vector<int> &V = EdgeVars[E.first];
       const int n = (int)V.size();
       if (n > 2) {
@@ -1584,6 +1707,24 @@ private:
                                      ExtrP.DeviationPenalty);
         }
 
+        // the precomputed switch paths (if the graph has them, only with
+        // the matching: on the arc variables)
+        if (ExtrP.UseDeviations && !M3Graph.SwitchPaths.empty()) {
+          if (ExtrP.MatchingContinuity)
+            // AddSwitchPaths(model);
+            // AddSwitchPaths(model, ExtrP.SwitchPathsWhole);
+            AddSwitchPaths(model, ExtrP.SwitchPathsWhole,
+                           ExtrP.FixSwitchPaths ? &ExtrP.FixedSwitchPaths
+                                                : nullptr,
+                           ExtrP.RestrictSwitchPaths
+                               ? &ExtrP.AllowedSwitchPaths
+                               : nullptr);
+          else
+            std::cout << "WARNING: switch paths only with the matching "
+                         "continuity, skipped"
+                      << std::endl;
+        }
+
         // the switch lines (on the arc variables of the deviation arcs,
         // only with the matching)
         if (ExtrP.SwitchTopology) {
@@ -2010,6 +2151,14 @@ public:
 
     M3Constraints.M3Solution = CompleteM3Solution;
 
+    // ONLY THE PARTS CONNECTED TO THE SOURCE (after each ILP, so after each
+    // step of the band): the connected components of the solution (active
+    // arcs, the switches only if used); kept the ones with a seed; without
+    // seeds (concave by edge, cover groups) the one touching the most cover
+    // groups (the foil of the set), the pieces apart removed
+    if (solved)
+      KeepSourceComponents(Seeds);
+
     if (solved) {
       ScalarType CurrW = M3Constraints.SolutionW(M3Constraints.M3Solution);
       M3Constraints.BeenSolved = true;
@@ -2018,6 +2167,90 @@ public:
       M3Constraints.BeenSolved = false;
 
     return solved;
+  }
+
+  // the components of M3Constraints.M3Solution not connected to the source
+  // removed (see Solve)
+  void KeepSourceComponents(const std::vector<int> &Seeds) {
+    std::vector<bool> &Sol = M3Constraints.M3Solution;
+    const int NN = (int)Sol.size();
+    // the components (active arcs between selected nodes; a switch arc only
+    // if used)
+    std::vector<int> Comp(NN, -1);
+    int NumComp = 0;
+    for (int s = 0; s < NN; s++) {
+      if (!Sol[s] || (Comp[s] >= 0))
+        continue;
+      std::vector<int> Stack(1, s);
+      Comp[s] = NumComp;
+      while (!Stack.empty()) {
+        int n = Stack.back();
+        Stack.pop_back();
+        for (size_t l = 0; l < M3Graph.N[n].size(); l++)
+          for (size_t j = 0; j < M3Graph.N[n][l].size(); j++) {
+            const auto &A = M3Graph.N[n][l][j];
+            int m = A.N;
+            if ((m < 0) || (m >= NN) || !Sol[m] || (Comp[m] >= 0) ||
+                !M3Graph.ArcActive(A))
+              continue;
+            if (A.Deviation &&
+                (LastUsedDeviation.count(std::make_pair(
+                     std::min(n, m), std::max(n, m))) == 0))
+              continue;
+            Comp[m] = NumComp;
+            Stack.push_back(m);
+          }
+      }
+      NumComp++;
+    }
+    if (NumComp <= 1)
+      return;
+    std::vector<char> Keep(NumComp, 0);
+    bool AnySeed = false;
+    for (int n : Seeds)
+      if ((n >= 0) && (n < NN) && (Comp[n] >= 0)) {
+        Keep[Comp[n]] = 1;
+        AnySeed = true;
+      }
+    if (!AnySeed) {
+      // the component touching the most cover groups
+      std::vector<int> NumGroups(NumComp, 0);
+      for (auto &G : M3Constraints.CoverNodes) {
+        std::set<int> CG;
+        for (int n : G)
+          if ((n >= 0) && (n < NN) && (Comp[n] >= 0))
+            CG.insert(Comp[n]);
+        for (int c : CG)
+          NumGroups[c]++;
+      }
+      int Best = -1;
+      for (int c = 0; c < NumComp; c++)
+        if ((NumGroups[c] > 0) && ((Best < 0) || (NumGroups[c] > NumGroups[Best])))
+          Best = c;
+      if (Best < 0)
+        return;
+      Keep[Best] = 1;
+    }
+    int NumRemoved = 0, NumPieces = 0;
+    std::vector<char> PieceSeen(NumComp, 0);
+    for (int n = 0; n < NN; n++)
+      if (Sol[n] && !Keep[Comp[n]]) {
+        Sol[n] = false;
+        NumRemoved++;
+        if (!PieceSeen[Comp[n]]) {
+          PieceSeen[Comp[n]] = 1;
+          NumPieces++;
+        }
+      }
+    for (auto it = LastUsedDeviation.begin(); it != LastUsedDeviation.end();)
+      if (!Sol[it->first] || !Sol[it->second])
+        it = LastUsedDeviation.erase(it);
+      else
+        ++it;
+    if (NumRemoved > 0)
+      std::cout << " ** ILP: " << NumPieces << " pieces not connected to the "
+                << "source removed (" << NumRemoved << " nodes) **"
+                << std::endl;
   }
 
   SheetSolveILPM3(SheetSolve_ConstraintsM3<ScalarType> &_M3Constraints,

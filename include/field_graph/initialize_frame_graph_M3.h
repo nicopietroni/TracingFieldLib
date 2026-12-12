@@ -447,67 +447,165 @@ private:
         VertSurfF[IndexV].push_back(i);
       }
 
-    // per surface vertex the clustered normals that define a tangent node
+    // PREVIOUS: clusters of the normals within 30 deg (greedy): a side of a
+    // concave edge curving away was split in two clusters, the second one
+    // (not on the concave) made the direction of that side tangent
+    // // per surface vertex the clustered normals that define a tangent node
+    // int NumMultiClusterV = 0;
+    // int NumConcaveSkipped = 0;
+    // std::vector<std::vector<Geo::Point3<ScalarType>>> VertTangentN(
+    //     VertSurfF.size());
+    // // the normals of the CONCAVE clusters of each vertex (not tangent): at a
+    // // vertex of a concave edge, the sheet continuing a side of the edge
+    // // passes through the vertex
+    // std::vector<std::vector<Geo::Point3<ScalarType>>> VertConcaveN(
+    //     VertSurfF.size());
+    // for (size_t v = 0; v < VertSurfF.size(); v++) {
+    //   std::vector<Geo::Point3<ScalarType>> SumN;
+    //   std::vector<bool> OnConcave;
+    //   for (size_t k = 0; k < VertSurfF[v].size(); k++) {
+    //     int IndexSF = VertSurfF[v][k];
+    //     Geo::Point3<ScalarType> CurrN = SurfFaceNormals[IndexSF];
+    //     CurrN.Normalize();
+
+    //     // check if the face has a concave edge incident to this vertex
+    //     bool ConcaveF = false;
+    //     int sizeF = SurfFaces[IndexSF].size();
+    //     for (int j = 0; j < sizeF; j++) {
+    //       int V0 = SurfFaces[IndexSF][j];
+    //       int V1 = SurfFaces[IndexSF][(j + 1) % sizeF];
+    //       if ((V0 != (int)v) && (V1 != (int)v))
+    //         continue;
+    //       std::pair<int, int> KeyE(std::min(V0, V1), std::max(V0, V1));
+    //       if (ConcaveSet.count(KeyE) > 0)
+    //         ConcaveF = true;
+    //     }
+
+    //     // add to the closest cluster or create a new one
+    //     int BestC = -1;
+    //     for (size_t c = 0; c < SumN.size(); c++) {
+    //       Geo::Point3<ScalarType> AvgN = SumN[c];
+    //       AvgN.Normalize();
+    //       if (fabs(Geo::Dot(AvgN, CurrN)) > CosClusterAngle) {
+    //         BestC = c;
+    //         break;
+    //       }
+    //     }
+    //     if (BestC == -1) {
+    //       SumN.push_back(CurrN);
+    //       OnConcave.push_back(ConcaveF);
+    //     } else {
+    //       if (Geo::Dot(SumN[BestC], CurrN) < 0)
+    //         CurrN = -CurrN;
+    //       SumN[BestC] += CurrN;
+    //       OnConcave[BestC] = OnConcave[BestC] || ConcaveF;
+    //     }
+    //   }
+    //   if (SumN.size() > 1)
+    //     NumMultiClusterV++;
+    //   for (size_t c = 0; c < SumN.size(); c++) {
+    //     if (OnConcave[c]) {
+    //       NumConcaveSkipped++;
+    //       Geo::Point3<ScalarType> CN = SumN[c];
+    //       CN.Normalize();
+    //       VertConcaveN[v].push_back(CN);
+    //       continue;
+    //     }
+    //     Geo::Point3<ScalarType> AvgN = SumN[c];
+    //     AvgN.Normalize();
+    //     VertTangentN[v].push_back(AvgN);
+    //   }
+    // }
+
+    // SECTORS (no angle): around each surface vertex the incident surface
+    // faces joined across the edges of the vertex that are NOT feature edges
+    // (convex or concave): the features split the star of the vertex in
+    // smooth pieces, each with its normal (the sum of the normals of its
+    // faces). A sector bounded by a concave edge at the vertex is not
+    // tangent (the sheet continuing that side passes through the vertex).
+    // Without features the star is one sector: the vertex normal
+    std::set<std::pair<int, int>> FeatureSet = ConcaveSet;
+    for (size_t i = 0; i < SurfConvexE.size(); i++) {
+      int V0 = SurfConvexE[i].first;
+      int V1 = SurfConvexE[i].second;
+      FeatureSet.insert(std::pair<int, int>(std::min(V0, V1), std::max(V0, V1)));
+    }
     int NumMultiClusterV = 0;
     int NumConcaveSkipped = 0;
     std::vector<std::vector<Geo::Point3<ScalarType>>> VertTangentN(
         VertSurfF.size());
+    // the normals of the CONCAVE sectors of each vertex (not tangent)
+    std::vector<std::vector<Geo::Point3<ScalarType>>> VertConcaveN(
+        VertSurfF.size());
     for (size_t v = 0; v < VertSurfF.size(); v++) {
-      std::vector<Geo::Point3<ScalarType>> SumN;
-      std::vector<bool> OnConcave;
-      for (size_t k = 0; k < VertSurfF[v].size(); k++) {
-        int IndexSF = VertSurfF[v][k];
-        Geo::Point3<ScalarType> CurrN = SurfFaceNormals[IndexSF];
-        CurrN.Normalize();
-
-        // check if the face has a concave edge incident to this vertex
-        bool ConcaveF = false;
-        int sizeF = SurfFaces[IndexSF].size();
+      const std::vector<int> &SF = VertSurfF[v];
+      if (SF.empty())
+        continue;
+      // union find on the faces of the star
+      std::vector<int> Par(SF.size());
+      for (size_t k = 0; k < SF.size(); k++)
+        Par[k] = (int)k;
+      std::function<int(int)> Find = [&](int x) {
+        return (Par[x] == x) ? x : (Par[x] = Find(Par[x]));
+      };
+      // the edges of the vertex of each face: (other vertex) -> faces
+      std::map<int, std::vector<int>> EdgeF;
+      std::vector<bool> ConcaveF(SF.size(), false);
+      for (size_t k = 0; k < SF.size(); k++) {
+        const std::vector<int> &F = SurfFaces[SF[k]];
+        int sizeF = F.size();
         for (int j = 0; j < sizeF; j++) {
-          int V0 = SurfFaces[IndexSF][j];
-          int V1 = SurfFaces[IndexSF][(j + 1) % sizeF];
+          int V0 = F[j];
+          int V1 = F[(j + 1) % sizeF];
           if ((V0 != (int)v) && (V1 != (int)v))
             continue;
+          int W = (V0 == (int)v) ? V1 : V0;
           std::pair<int, int> KeyE(std::min(V0, V1), std::max(V0, V1));
           if (ConcaveSet.count(KeyE) > 0)
-            ConcaveF = true;
-        }
-
-        // add to the closest cluster or create a new one
-        int BestC = -1;
-        for (size_t c = 0; c < SumN.size(); c++) {
-          Geo::Point3<ScalarType> AvgN = SumN[c];
-          AvgN.Normalize();
-          if (fabs(Geo::Dot(AvgN, CurrN)) > CosClusterAngle) {
-            BestC = c;
-            break;
-          }
-        }
-        if (BestC == -1) {
-          SumN.push_back(CurrN);
-          OnConcave.push_back(ConcaveF);
-        } else {
-          if (Geo::Dot(SumN[BestC], CurrN) < 0)
-            CurrN = -CurrN;
-          SumN[BestC] += CurrN;
-          OnConcave[BestC] = OnConcave[BestC] || ConcaveF;
+            ConcaveF[k] = true;
+          if (FeatureSet.count(KeyE) == 0)
+            EdgeF[W].push_back((int)k);
         }
       }
-      if (SumN.size() > 1)
+      for (auto &EF : EdgeF)
+        for (size_t a = 1; a < EF.second.size(); a++)
+          Par[Find(EF.second[a])] = Find(EF.second[0]);
+      // sum of the normals and concave flag per sector
+      std::map<int, Geo::Point3<ScalarType>> SecN;
+      std::map<int, bool> SecConcave;
+      for (size_t k = 0; k < SF.size(); k++) {
+        int R = Find((int)k);
+        Geo::Point3<ScalarType> CurrN = SurfFaceNormals[SF[k]];
+        CurrN.Normalize();
+        if (SecN.count(R) == 0) {
+          SecN[R] = CurrN;
+          SecConcave[R] = false;
+        } else
+          SecN[R] += CurrN;
+        if (ConcaveF[k])
+          SecConcave[R] = true;
+      }
+      if (SecN.size() > 1)
         NumMultiClusterV++;
-      for (size_t c = 0; c < SumN.size(); c++) {
-        if (OnConcave[c]) {
+      for (auto &SN : SecN) {
+        Geo::Point3<ScalarType> AvgN = SN.second;
+        if (!(AvgN.Norm() > 0))
+          continue;
+        AvgN.Normalize();
+        if (SecConcave[SN.first]) {
           NumConcaveSkipped++;
+          VertConcaveN[v].push_back(AvgN);
           continue;
         }
-        Geo::Point3<ScalarType> AvgN = SumN[c];
-        AvgN.Normalize();
         VertTangentN[v].push_back(AvgN);
       }
     }
 
     // then get all nodes having one vertex on surface
     int NumAmbiguous = 0;
+    // face/vertex cases not tangent: the direction of a side of a concave
+    // edge through the vertex
+    int NumConcaveAxisKept = 0;
     for (size_t i = 0; i < TetraInternalFaces.size(); i++) {
       int IndexF = i;
       int sizeF = TetraInternalFaces[IndexF].size();
@@ -529,11 +627,35 @@ private:
           // get the most aligned direction
           int IndexDir = FacesFrameField[IndexF].BestM3DirectionI(ExitDir);
 
-          // too far from all frame directions: no sheet can be tangent
-          ScalarType DotV = fabs(
-              Geo::Dot(FacesFrameField[IndexF].GetDirection(IndexDir), ExitDir));
-          if (DotV < CosClusterAngle) {
-            NumAmbiguous++;
+          // // too far from all frame directions: no sheet can be tangent
+          // ScalarType DotV = fabs(
+          //     Geo::Dot(FacesFrameField[IndexF].GetDirection(IndexDir), ExitDir));
+          // if (DotV < CosClusterAngle) {
+          //   NumAmbiguous++;
+          //   continue;
+          // }
+          // (no threshold: the closest direction, as in the first version
+          // with the vertex normal; only counted, far from all directions)
+          {
+            ScalarType DotV = fabs(Geo::Dot(
+                FacesFrameField[IndexF].GetDirection(IndexDir), ExitDir));
+            if (DotV < CosClusterAngle)
+              NumAmbiguous++;
+          }
+
+          // at a vertex of a concave edge, the M3 directions of its sides
+          // (the closest to the normals of the concave clusters) are never
+          // tangent: another cluster of the vertex in the same direction
+          // (the surface of a side curving away, split from the concave
+          // cluster by the 30 deg of the clustering) made tangent, on all
+          // the faces through the edge, the node continuing that side: the
+          // side had no node at all
+          bool ConcaveAxis = false;
+          for (const Geo::Point3<ScalarType> &CN : VertConcaveN[IndexVSurf])
+            if (FacesFrameField[IndexF].BestM3DirectionI(CN) == IndexDir)
+              ConcaveAxis = true;
+          if (ConcaveAxis) {
+            NumConcaveAxisKept++;
             continue;
           }
 
@@ -549,17 +671,26 @@ private:
                        TangentNodes.end());
 
     if (NumMultiClusterV > 0)
-      std::cout << "WARNING: " << NumMultiClusterV
-                << " surface vertices with more than one normal cluster"
-                << " (feature edges/corners)" << std::endl;
+      std::cout << "Tangent nodes: " << NumMultiClusterV
+                << " surface vertices with more than one sector (split by "
+                   "the feature edges)"
+                << std::endl;
     if (NumConcaveSkipped > 0)
       std::cout << "WARNING: " << NumConcaveSkipped
                 << " normal clusters on concave features not set as tangent"
                 << std::endl;
+    if (NumConcaveAxisKept > 0)
+      std::cout << "Tangent nodes: " << NumConcaveAxisKept
+                << " face/vertex cases not tangent (the direction of a side "
+                   "of a concave edge through the vertex, another normal "
+                   "cluster in the same direction)"
+                << std::endl;
     if (NumAmbiguous > 0)
       std::cout << "WARNING: " << NumAmbiguous
-                << " face/vertex cases with a surface normal far from all"
-                << " frame directions (no tangent node set)" << std::endl;
+                << " face/vertex cases with a surface normal far (30 deg) "
+                   "from all frame directions (tangent set anyway on the "
+                   "closest, only counted)"
+                << std::endl;
   }
 
   static void
@@ -1036,6 +1167,20 @@ private:
     // same M3 direction: the frame directions of the two faces closer than
     // the other two (they are 90 deg apart, 45 deg separates them)
     const ScalarType CosSame = std::cos((ScalarType)M_PI / 4);
+    // NO ROTATION ALONG A GROUP: the joins were pairwise (two nodes at a
+    // shared vertex with the same direction), so through many joins the
+    // direction could rotate all around a group (each step under 45 deg).
+    // Now each group has the direction of its first node (Rep, by root) and
+    // two groups are joined only if their directions are the same too: in a
+    // group the field direction does not turn away from where it started
+    std::vector<Geo::Point3<ScalarType>> Rep(MaxL, Geo::Point3<ScalarType>(0, 0, 0));
+    std::vector<char> HasRep(MaxL, 0);
+    for (size_t i = 0; i < Nodes.size(); i++)
+      if ((Labels[i] >= 0) && !HasRep[Labels[i]]) {
+        Rep[Labels[i]] = DirOf(Nodes[i]);
+        HasRep[Labels[i]] = 1;
+      }
+    int NumRotated = 0;
     int NumJoins = 0;
     for (auto &BV : ByVert)
       for (size_t a = 0; a < BV.second.size(); a++)
@@ -1048,7 +1193,17 @@ private:
             continue;
           if (std::fabs(Geo::Dot(DirOf(Nodes[i]), DirOf(Nodes[j]))) < CosSame)
             continue;
+          // (the directions of the two groups: the same too)
+          if (HasRep[Ri] && HasRep[Rj] &&
+              (std::fabs(Geo::Dot(Rep[Ri], Rep[Rj])) < CosSame)) {
+            NumRotated++;
+            continue;
+          }
           Par[Ri] = Rj;
+          if (!HasRep[Rj] && HasRep[Ri]) {
+            Rep[Rj] = Rep[Ri];
+            HasRep[Rj] = 1;
+          }
           NumJoins++;
         }
     // compact labels
@@ -1086,7 +1241,9 @@ private:
     }
     std::cout << "Concave groups by M3 direction: " << NumBefore
               << " chain sides -> " << NewId.size() << " groups (" << NumJoins
-              << " joins)" << std::endl;
+              << " joins, " << NumRotated
+              << " not joined: the field turned along the group)"
+              << std::endl;
     // the chains in each group (more than one: joined at a shared vertex)
     std::map<int, std::set<int>> GroupChains;
     for (int L : Labels)
@@ -1239,7 +1396,15 @@ private:
             int e = Queue[q];
             for (int v : {SurfConcaveE[e].first, SurfConcaveE[e].second})
               for (int f : VertEdges[v]) {
-                if (Swap[f] >= 0)
+                // if (Swap[f] >= 0)
+                //   continue;
+                // ONLY ALONG THE SAME CHAIN: at a vertex where another
+                // concave feature meets, its edge was reached from this one
+                // and its sides set by comparing the normals of unrelated
+                // faces (random), then propagated along its whole chain:
+                // the two sides mixed in one label (nodes of both sides,
+                // two directions, along the same concave edges)
+                if ((Swap[f] >= 0) || (ChainOf[f] != ChainOf[e]))
                   continue;
                 Swap[f] = 0;
                 ScalarType Same =
@@ -1259,12 +1424,43 @@ private:
       int NumSides = 0, NumMissing = 0;
       // reasons of the missing sides (debug)
       int MissNoFace = 0, MissTangent = 0, MissNoExit = 0;
+      // sides whose node came from the cover (the face on the plane missing
+      // or not usable): every side with a candidate gets one node
+      int NumFromCover = 0;
+      // sides whose best node was the node of the other side of the same
+      // edge (the two normals in the same M3 class: shallow edge?)
+      int NumSameNodeSides = 0;
       ScalarType WorstAngle = 0;
+      // (debug) the concave edges left without a node, with the reason
+      int NumNoTwoSurfF = 0;
+      auto EdgeMid = [&](size_t i) {
+        return (SurfVertPos[SurfConcaveE[i].first] +
+                SurfVertPos[SurfConcaveE[i].second]) *
+               (ScalarType)0.5;
+      };
       for (size_t i = 0; i < ConcEdgeF.size(); i++) {
-        if (ConcExtF[i].size() != 2)
+        // if (ConcExtF[i].size() != 2)
+        //   continue;
+        // (it was skipped SILENTLY: no node at all on the edge)
+        if (ConcExtF[i].size() != 2) {
+          NumNoTwoSurfF++;
+          Geo::Point3<ScalarType> M = EdgeMid(i);
+          std::cout << "CONCAVE EDGE " << i << " (chain " << ChainOf[i]
+                    << ", at " << M.X << " " << M.Y << " " << M.Z
+                    << "): NO NODE, " << ConcExtF[i].size()
+                    << " surface faces found on it (2 expected), "
+                    << ConcEdgeF[i].size()
+                    << " tet faces through it (0: the edge is not in the "
+                       "tet mesh, split?)"
+                    << std::endl;
           continue;
+        }
         int Feature = ChainOf[i];
         int ExtF[2] = {ConcExtF[i][0].first, ConcExtF[i][1].first};
+        // the node of each side of THIS edge: the two sides must have two
+        // different nodes (the same node for both, taken once, left the
+        // second side without its own node)
+        int SideNode[2] = {-1, -1};
         for (int side = 0; side < 2; side++) {
           NumSides++;
           // the sides of a chain are made consistent with the first edge
@@ -1314,8 +1510,9 @@ private:
           // node with the M3 direction of this side (closest to the normal of
           // the surface face, same M3 class: within 45 deg), not tangent,
           // exit on the edge: at least one in the solution
+          // (kept for the fallback below)
+          std::vector<int> Cover;
           {
-            std::vector<int> Cover;
             const ScalarType CosM3 = std::cos((ScalarType)M_PI / 4);
             for (size_t j = 0; j < ConcEdgeF[i].size(); j++) {
               int IndexF = ConcEdgeF[i][j].first;
@@ -1384,10 +1581,16 @@ private:
               MissTangent++;
             else if ((IndexN >= 0) && !Facegraph.IsExitLabel(IndexN, IndexL))
               MissNoExit++;
-            if ((IndexN >= 0) &&
+            // (the node of the other side of this edge: not this side's)
+            const bool SameAsOther =
+                (IndexN >= 0) && (side == 1) && (IndexN == SideNode[0]);
+            if (SameAsOther)
+              NumSameNodeSides++;
+            if ((IndexN >= 0) && !SameAsOther &&
                 (Facegraph.NodeType(IndexN) != TangentDomain) &&
                 Facegraph.IsExitLabel(IndexN, IndexL)) {
               Found = true;
+              SideNode[side] = IndexN;
               if (Taken.count(IndexN) == 0) {
                 Taken.insert(IndexN);
                 Facegraph.NodesOnConcaveE.push_back(IndexN);
@@ -1413,8 +1616,93 @@ private:
             ScalarType Ang = acos(std::min((ScalarType)1, BestAll)) * 180 / M_PI;
             WorstAngle = std::max(WorstAngle, Ang);
           }
-          if (!Found)
+          // FALLBACK: no node from the face on the plane (none within 15
+          // deg, or its node tangent or without the exit on the edge): the
+          // side would have no node at all (a hole in the chain, the seeds
+          // missing there, the solve fails). The candidate of the cover on
+          // the face closest to the plane (same M3 class, not tangent, exit
+          // on the edge)
+          if (!Found && !Cover.empty()) {
+            int BestN = -1;
+            ScalarType BestPl = -1;
+            for (int n : Cover) {
+              // (not the node of the other side of this edge)
+              if (n == SideNode[1 - side])
+                continue;
+              int IndexF = Field::FrameFieldM3Graph::ElemOfNode(n);
+              ScalarType Pl = fabs(Geo::Dot(FaceNorm(IndexF), SideN));
+              if (Pl > BestPl) {
+                BestPl = Pl;
+                BestN = n;
+              }
+            }
+            if (BestN >= 0) {
+              Found = true;
+              SideNode[side] = BestN;
+              NumFromCover++;
+              if (Taken.count(BestN) == 0) {
+                Taken.insert(BestN);
+                Facegraph.NodesOnConcaveE.push_back(BestN);
+                Facegraph.NodesOnConcaveELabel.push_back(
+                    Feature * 2 + ((Swap[i] > 0) ? (1 - side) : side));
+              }
+            }
+          }
+          if (!Found) {
             NumMissing++;
+            {
+              ScalarType CosN = fabs(
+                  Geo::Dot(FaceNorm(ExtF[0]), FaceNorm(ExtF[1])));
+              std::cout << "CONCAVE EDGE " << i << ": angle between the "
+                        << "normals of its two surface faces "
+                        << acos(std::min((ScalarType)1, CosN)) * 180 / M_PI
+                        << " deg, node of the other side "
+                        << SideNode[1 - side] << std::endl;
+            }
+            // (debug) why: each face through the edge
+            int RSurf = 0, RSide = 0, RClass = 0, RTang = 0, RExit = 0;
+            const ScalarType CosM3 = std::cos((ScalarType)M_PI / 4);
+            for (size_t j = 0; j < ConcEdgeF[i].size(); j++) {
+              int IndexF = ConcEdgeF[i][j].first;
+              int IndexL = ConcEdgeF[i][j].second;
+              if ((IndexF == ExtF[0]) || (IndexF == ExtF[1])) {
+                RSurf++;
+                continue;
+              }
+              if (HasEdge && (Geo::Dot(OffEdge(IndexF), SurfDir) >= 0)) {
+                RSide++;
+                continue;
+              }
+              int BD = -1;
+              ScalarType BDot = CosM3;
+              for (int d = 0; d < 3; d++) {
+                ScalarType Dt = fabs(
+                    Geo::Dot(FacesFrameField[IndexF].GetDirection(d), SideN));
+                if (Dt > BDot) {
+                  BDot = Dt;
+                  BD = d;
+                }
+              }
+              if (BD < 0) {
+                RClass++;
+                continue;
+              }
+              int IndexN = Field::FrameFieldM3Graph::NodeOfElemDir(IndexF, BD);
+              if (Facegraph.NodeType(IndexN) == TangentDomain)
+                RTang++;
+              else if (!Facegraph.IsExitLabel(IndexN, IndexL))
+                RExit++;
+            }
+            Geo::Point3<ScalarType> M = EdgeMid(i);
+            std::cout << "CONCAVE EDGE " << i << " side " << side << " (chain "
+                      << ChainOf[i] << ", at " << M.X << " " << M.Y << " "
+                      << M.Z << "): NO NODE; tet faces through it "
+                      << ConcEdgeF[i].size() << ": " << RSurf << " surface, "
+                      << RSide << " on the side of the surface face, "
+                      << RClass << " no M3 direction within 45 deg of the "
+                      << "normal, " << RTang << " tangent node, " << RExit
+                      << " node without exit on the edge" << std::endl;
+          }
         }
       }
       // FACES AROUND THE VERTICES OF THE FEATURE (not through a concave
@@ -1487,6 +1775,21 @@ private:
                    "edges), "
                 << Facegraph.NodesOnConcaveEByV.size()
                 << " around the vertices" << std::endl;
+      if (NumNoTwoSurfF > 0)
+        std::cout << "WARNING: " << NumNoTwoSurfF
+                  << " concave edges without their two surface faces in the "
+                     "tet mesh: NO NODE on them"
+                  << std::endl;
+      if (NumSameNodeSides > 0)
+        std::cout << "Concave features: " << NumSameNodeSides
+                  << " sides whose best node was the node of the other side "
+                     "of the same edge (another taken)"
+                  << std::endl;
+      if (NumFromCover > 0)
+        std::cout << "Concave features: " << NumFromCover
+                  << " sides of concave edges with the node from the cover "
+                     "(no usable face on the plane)"
+                  << std::endl;
       if (NumMissing > 0)
         std::cout << "WARNING: " << NumMissing << " out of " << NumSides
                   << " sides of concave edges without a face on the plane "
@@ -2870,7 +3173,20 @@ public:
          const std::set<int> *SwitchSingVerts = nullptr,
          // with SwitchSingVerts: only the side edges of the walks (along
          // them, not the crossed ones)
-         const bool SwitchSideEdges = false)
+         const bool SwitchSideEdges = false,
+         // PRECOMPUTED SWITCH PATHS: the switch arcs only on the edges of
+         // the switch lines from the concave chains (M3SheetWalks::
+         // ConcaveSwitchPaths, stored in Facegraph.SwitchPaths), ending on
+         // the surface or on SwitchPathEnds (the singular vertices); at
+         // least SwitchPathMin per chain, one every SwitchPathStep edges
+         const bool SwitchPaths = false,
+         // const std::set<int> *SwitchPathEnds = nullptr,
+         // the singular curves (polylines of edges): the paths also to them
+         // and from them
+         const std::vector<std::vector<std::pair<int, int>>> *SwitchPathSing =
+             nullptr,
+         const int SwitchPathMin = 8,
+         const ScalarType SwitchPathStep = 4)
   {
 
     Facegraph.Clear();
@@ -2963,9 +3279,37 @@ public:
       // AddDeviationConnections(Facegraph, VertPos, TetraInternalFaces,
       //                         ExtEdges, DeviationVerts,
       //                         UseCand ? &CandE : nullptr);
+      // (precomputed switch paths: the switch arcs only on their edges)
+      bool UsePaths = false;
+      if (SwitchPaths) {
+        // std::set<int> Ends;
+        // for (auto &E : ExtEdges) {
+        //   Ends.insert(E.first);
+        //   Ends.insert(E.second);
+        // }
+        // if (SwitchPathEnds != nullptr)
+        //   Ends.insert(SwitchPathEnds->begin(), SwitchPathEnds->end());
+        Geo::M3SheetWalks<ScalarType, Field::FrameField<ScalarType>> PWalks(
+            Facegraph, VertPos, TetraInternalFaces, FacesFrameField);
+        // PWalks.ConcaveSwitchPaths(Ends, ExtEdges, SwitchPathMin,
+        //                           SwitchPathStep, Facegraph.SwitchPaths,
+        //                           Facegraph.SwitchPathLabel);
+        // (concave -> surface / singularity, singularity -> surface /
+        // singularity)
+        const std::vector<std::vector<std::pair<int, int>>> NoSing;
+        PWalks.SwitchPathsFromFeatures(
+            (SwitchPathSing != nullptr) ? *SwitchPathSing : NoSing, ExtEdges,
+            SwitchPathMin, SwitchPathStep, Facegraph.SwitchPaths,
+            Facegraph.SwitchPathLabel, &Facegraph.SwitchPathEndCurve);
+        CandE.clear();
+        for (auto &P : Facegraph.SwitchPaths)
+          for (auto &E : P)
+            CandE.insert(E);
+        UsePaths = true;
+      }
       AddDeviationConnections(Facegraph, VertPos, TetraInternalFaces,
                               ExtEdges, DeviationVerts,
-                              UseCand ? &CandE : nullptr);
+                              (UseCand || UsePaths) ? &CandE : nullptr);
       // how the folds are distributed (for a fold limit)
       Facegraph.PrintDeviationFoldHistogram(15, false);
     }

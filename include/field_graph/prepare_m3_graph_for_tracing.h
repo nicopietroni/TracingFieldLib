@@ -675,6 +675,33 @@ public:
     return NumBad;
   }
 
+  // NODES REACHED from the Seeds through the active arcs (enabled nodes):
+  // the part of the graph where a sheet from those seeds can be (the rest
+  // is not reachable). The same walk as ReachableFromSeed / the Reached of
+  // SeparatingWallsOfSeed, from more seeds, as nodes. Returns their number
+  static int ReachedFromSeeds(const Geo::LabelNeighOrientedGraph<ScalarType> &G,
+                              const std::vector<int> &Seeds,
+                              std::vector<bool> &Reached) {
+    Reached.assign(G.NumNodes(), false);
+    std::vector<int> Queue;
+    for (int s : Seeds)
+      if ((s >= 0) && (s < (int)Reached.size()) && G.IsEnabled(s) &&
+          !Reached[s]) {
+        Reached[s] = true;
+        Queue.push_back(s);
+      }
+    for (size_t q = 0; q < Queue.size(); q++) {
+      std::vector<int> IndexNeigh;
+      G.ActiveNeigh(Queue[q], IndexNeigh);
+      for (int m : IndexNeigh)
+        if (!Reached[m] && G.IsEnabled(m)) {
+          Reached[m] = true;
+          Queue.push_back(m);
+        }
+    }
+    return (int)Queue.size();
+  }
+
   // DEBUG: nodes reachable from Seed through the active arcs (no constraint
   // of the solver). The normal of each node is transported along the arcs
   // with a sign: a node reached with both signs means the family of sheets

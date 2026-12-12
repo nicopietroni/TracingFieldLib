@@ -75,6 +75,17 @@ class ARAP
             //            if (ConstrRotations[i].size()==0)
             //            {
             std::vector<Point3<ScalarType> >  PFix,PMov;
+            // the vertex itself in the cell (the rotation of the star
+            // around it, as in ARAP: without it the fit is the one of the
+            // ring of neighbours around their own centroid)
+            bool HasCenter=false;
+            for (size_t j=0;j<Kernel[i].size();j++)
+                HasCenter|=(Kernel[i][j]==(int)i);
+            if (!HasCenter)
+            {
+                PFix.push_back(VertRestPos[i]);
+                PMov.push_back(Pos[i]);
+            }
             for (size_t j=0;j<Kernel[i].size();j++)
             {
                 int IndexV=Kernel[i][j];
@@ -165,14 +176,19 @@ public:
         LSolve.Init(Kernel,Weight,Fixed,LinConstr);
     }
 
+    // StartFromRest false: the iterations start from RetPos (e.g. a first
+    // deformation already close), not from the rest positions
     void IterateUntilConvergence(std::vector<Point3<ScalarType> > &RetPos,
                                  std::vector<Point3<ScalarType> > &FixPos,
                                  const ScalarType &ConvergStep,
                                  int MaxIte=4,
                                  bool WriteDBG=false,
-                                 bool RotationCorrection=true)
+                                 bool RotationCorrection=true,
+                                 bool StartFromRest=true)
     {
-        RetPos=VertRestPos;
+        //RetPos=VertRestPos;
+        if (StartFromRest || (RetPos.size()!=VertRestPos.size()))
+            RetPos=VertRestPos;
         if (RotationCorrection)
         {
             assert(FixPos.size()==Fixed.size());
@@ -191,12 +207,22 @@ public:
             }
             if (WriteDBG)
                 std::cout<<"Max Steps Reached"<<std::endl;
+            // (the last solve was done with the rotations of the positions
+            // before it: they are the ones of the result up to MaxMov)
         }
         else
         {
             TargetLaplacian=Laplacian;
             LSolve.SolveLaplacian(TargetLaplacian,FixPos,RetPos);
         }
+    }
+
+    // the rotation of each vertex (rest -> Pos), e.g. to carry a field with
+    // the deformation
+    void GetRotations(std::vector<Point3<ScalarType> > &Pos,
+                      std::vector<Eigen::Matrix3<ScalarType> > &RotVFrames)
+    {
+        GetRotFrames(Pos,RotVFrames);
     }
 };
 

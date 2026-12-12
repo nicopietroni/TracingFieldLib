@@ -72,6 +72,13 @@ public:
     // 0 or 1 on the surface and on the singularities (SwitchEndVerts): no
     // bifurcation, no end inside, no line through a singularity
     bool SwitchTopology = false;
+    // PRECOMPUTED SWITCH PATHS (if the graph has them, EncodeSwitchPaths):
+    // the switch edges only on the paths; true: each path whole or not at
+    // all
+    bool SwitchPathsWhole = true;
+    // only the paths in AllowedSwitchPaths (RestrictSwitchPaths)
+    bool RestrictSwitchPaths = false;
+    std::vector<int> AllowedSwitchPaths;
     // all the seeds of a concave chain on the same sheet (see
     // SheetSolve_ConstraintsM3::ConcaveChainForbidden)
     bool ConcaveChainOneFoil = false;
@@ -286,6 +293,13 @@ private:
       if (ExtrP.SwitchTopology && Switch)
         EncodeSwitchTopology(ExtrP.SwitchEndVerts, NextVar, ClausesS,
                              AtMostS);
+      // the precomputed switch paths (if the graph has them)
+      if (Switch && !M3Graph.SwitchPaths.empty())
+        // EncodeSwitchPaths(ExtrP.SwitchPathsWhole, NextVar, ClausesS);
+        EncodeSwitchPaths(ExtrP.SwitchPathsWhole, NextVar, ClausesS,
+                          ExtrP.RestrictSwitchPaths
+                              ? &ExtrP.AllowedSwitchPaths
+                              : nullptr);
       // no crossings on the face literals
       std::vector<std::vector<int>> AtMostTwoS = AtMostTwo;
       if (NoCrossFaces)
@@ -616,6 +630,61 @@ private:
               << " face literals, " << NumGroups << " edges" << std::endl;
   }
 
+  // PRECOMPUTED SWITCH PATHS (M3Graph.SwitchPaths, the switch arcs only on
+  // their edges), as in the ILP (AddSwitchPaths): a literal x per path (a
+  // path with an edge without switch literal cannot be on); Whole: x ->
+  // every edge of it a switch edge; a switch edge -> one of the paths
+  // through it on
+  void EncodeSwitchPaths(const bool Whole, int &NextVar,
+                         std::vector<std::vector<int>> &Clauses,
+                         // (only these paths: nullptr all)
+                         const std::vector<int> *Allowed = nullptr) {
+    std::set<int> AllowedSet;
+    if (Allowed != nullptr)
+      AllowedSet.insert(Allowed->begin(), Allowed->end());
+    auto Pos = [](int v) { return v + 1; };
+    auto Neg = [](int v) { return -(v + 1); };
+    std::map<std::pair<int, int>, std::vector<int>> EdgePaths;
+    int NumOn = 0, NumOff = 0;
+    // for (const auto &P : M3Graph.SwitchPaths) {
+    for (size_t pi = 0; pi < M3Graph.SwitchPaths.size(); pi++) {
+      const auto &P = M3Graph.SwitchPaths[pi];
+      if ((Allowed != nullptr) && (AllowedSet.count((int)pi) == 0))
+        continue;
+      bool Ok = !P.empty();
+      for (const auto &E : P)
+        if (LastEdgeVar.count(E) == 0) {
+          Ok = false;
+          break;
+        }
+      if (!Ok) {
+        NumOff++;
+        continue;
+      }
+      const int x = NextVar++;
+      NumOn++;
+      for (const auto &E : P) {
+        if (Whole)
+          Clauses.push_back({Neg(x), Pos(LastEdgeVar[E])});
+        EdgePaths[E].push_back(x);
+      }
+    }
+    int NumEdgesOff = 0;
+    for (auto &E : LastEdgeVar) {
+      std::vector<int> C(1, Neg(E.second));
+      auto It = EdgePaths.find(E.first);
+      if (It == EdgePaths.end())
+        NumEdgesOff++;
+      else
+        for (int x : It->second)
+          C.push_back(Pos(x));
+      Clauses.push_back(C);
+    }
+    std::cout << " ** SAT switch paths: " << NumOn << " usable, " << NumOff
+              << " not usable, " << NumEdgesOff << " switch edges off a path"
+              << std::endl;
+  }
+
   void EncodeSwitchTopology(
       const std::vector<int> &EndVerts, int &NextVar,
       std::vector<std::vector<int>> &Clauses,
@@ -810,9 +879,58 @@ public:
     // if (!FilterSeeds.empty())
     //   Geo::LabelGraphFuctions<ScalarType>::FilterSelectedFromSeed(
     //       M3Graph, FilterSeeds, M3Constraints.M3Solution);
-    if (!FilterSeeds.empty())
-      Geo::LabelGraphFuctions<ScalarType>::FilterSelectedFromSeedUsed(
-          M3Graph, FilterSeeds, M3Constraints.M3Solution, LastUsedDeviation);
+    // if (!FilterSeeds.empty())
+    //   Geo::LabelGraphFuctions<ScalarType>::FilterSelectedFromSeedUsed(
+    //       M3Graph, FilterSeeds, M3Constraints.M3Solution, LastUsedDeviation);
+    // ONLY WHAT IS NEEDED: every active cover node was a seed, so any extra
+    // part touching a concave edge survived (a valid SAT solution, a mess
+    // for the ILP after it). Now: the parts connected to the hard seeds;
+    // then, for each cover group not covered yet, the part of one of its
+    // active nodes (the extra parts covering groups already covered go)
+    if (!FilterSeeds.empty()) {
+      const std::vector<bool> All = M3Constraints.M3Solution;
+      std::vector<bool> Keep(All.size(), false);
+      if (!ExtrP.HardNodes.empty()) {
+        Keep = All;
+        Geo::LabelGraphFuctions<ScalarType>::FilterSelectedFromSeedUsed(
+            M3Graph, ExtrP.HardNodes, Keep, LastUsedDeviation);
+      }
+      int NumExtraParts = 0;
+      for (auto &G : M3Constraints.CoverNodes) {
+        bool Covered = false;
+        int First = -1;
+        for (int n : G) {
+          if ((n < 0) || (n >= (int)All.size()) || !All[n])
+            continue;
+          if (Keep[n]) {
+            Covered = true;
+            break;
+          }
+          if (First < 0)
+            First = n;
+        }
+        if (Covered || (First < 0))
+          continue;
+        // the part of First
+        std::vector<bool> Part = All;
+        Geo::LabelGraphFuctions<ScalarType>::FilterSelectedFromSeedUsed(
+            M3Graph, std::vector<int>(1, First), Part, LastUsedDeviation);
+        for (size_t i = 0; i < Part.size(); i++)
+          if (Part[i])
+            Keep[i] = true;
+        NumExtraParts++;
+      }
+      int NumRemoved = 0;
+      for (size_t i = 0; i < All.size(); i++)
+        if (All[i] && !Keep[i])
+          NumRemoved++;
+      M3Constraints.M3Solution = Keep;
+      if (NumRemoved > 0)
+        std::cout << " ** SAT: " << NumRemoved
+                  << " nodes not needed by the seeds removed ("
+                  << NumExtraParts << " parts kept for the cover) **"
+                  << std::endl;
+    }
     // the switches of the removed parts
     for (auto it = LastUsedDeviation.begin(); it != LastUsedDeviation.end();)
       if (!M3Constraints.M3Solution[it->first] ||

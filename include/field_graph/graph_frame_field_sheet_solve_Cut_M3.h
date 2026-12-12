@@ -666,6 +666,11 @@ private:
   }
 
 public:
+  // sheets of the last Solve that could not be cut at all (not orientable in
+  // the band, e.g. crossing themselves, no finite cut, ...): kept as they
+  // were (the caller can solve them otherwise)
+  int NumSkipped = 0;
+
   void ExtractSurfacesFormSolution(
       const std::vector<Geo::Point3<ScalarType>> &OriginalVertPos,
       std::vector<std::vector<Geo::Point3<ScalarType>>> &FoilVertices,
@@ -725,6 +730,7 @@ public:
               << std::endl;
 
     ScalarType TotOld = 0, TotNew = 0;
+    NumSkipped = 0;
     for (size_t c = 0; c < Comps.size(); c++) {
       std::vector<int> Sheet = Comps[c];
       std::set<int> SheetSet(Sheet.begin(), Sheet.end());
@@ -741,6 +747,9 @@ public:
       for (; Iter < P.MaxIterations; Iter++) {
         ScalarType OldC, NewC;
         int Res = RefineSheetOnce(Sol, Sheet, Seeds, P, OldC, NewC);
+        // (skipped at the first try: this sheet cannot be cut)
+        if ((Res == -1) && (Iter == 0))
+          NumSkipped++;
         if (Res != 1)
           break;
         CurrCost = NewC;
@@ -760,6 +769,9 @@ public:
       if ((sn >= 0) && (sn < (int)Sol.size()) && Sol[sn])
         MatchedSeed[i] = true;
     }
+    if (NumSkipped > 0)
+      std::cout << "** Cut: " << NumSkipped << " sheets could not be cut **"
+                << std::endl;
     std::cout << "** Cut done: cost " << TotOld << " -> " << TotNew << " in "
               << std::chrono::duration<double>(
                      std::chrono::steady_clock::now() - t0)
