@@ -149,6 +149,154 @@ inline bool WritePath(const std::string &filename,
   return true;
 }
 
+// NEW: as WritePath, with a mark (a string, empty for none) on the header of
+// each path: "P <i> <Mark>"
+inline bool WritePath(const std::string &filename,
+                      const std::vector<std::vector<int>> &Path,
+                      const std::vector<std::string> &Marks,
+                      bool writeInfo = true) {
+  if (writeInfo)
+    std::cout << "Saving:" << filename.c_str() << std::endl;
+
+  std::ofstream outfile(filename);
+  if (!outfile) {
+    std::cerr << "Error: Could not open file " << filename.c_str() << std::endl;
+    return false;
+  }
+
+  for (size_t i = 0; i < Path.size(); i++) {
+    outfile << "P " << i;
+    if ((i < Marks.size()) && (!Marks[i].empty()))
+      outfile << " " << Marks[i];
+    outfile << "\n";
+    if (!outfile)
+      return false;
+    for (size_t j = 0; j < Path[i].size(); j++)
+      outfile << Path[i][j] << "\n";
+  }
+
+  outfile.close();
+  return true;
+}
+
+// NEW: the paths as positions, independent from the mesh. For each path:
+//   P <i> [<Mark>]
+//   V <n>        then n lines "x y z"
+//   E <m>        then m lines "a b" (indices of the points of this path,
+//                0-based)
+// A closed path (first vertex == last vertex) has its points once and the
+// closing edge (n-1, 0); repeated consecutive vertices are skipped.
+template <class ScalarType>
+inline bool WritePathPositions(const std::string &filename,
+                               const std::vector<Geo::Point3<ScalarType>> &VertPos,
+                               const std::vector<std::vector<int>> &Path,
+                               const std::vector<std::string> &Marks,
+                               bool writeInfo = true) {
+  if (writeInfo)
+    std::cout << "Saving:" << filename.c_str() << std::endl;
+
+  std::ofstream outfile(filename);
+  if (!outfile) {
+    std::cerr << "Error: Could not open file " << filename.c_str() << std::endl;
+    return false;
+  }
+  outfile.precision(10);
+
+  for (size_t i = 0; i < Path.size(); i++) {
+    // the vertices, without consecutive repetitions
+    std::vector<int> Seq;
+    for (size_t j = 0; j < Path[i].size(); j++)
+      if (Seq.empty() || (Seq.back() != Path[i][j]))
+        Seq.push_back(Path[i][j]);
+    bool Closed = ((Seq.size() > 2) && (Seq.front() == Seq.back()));
+    if (Closed)
+      Seq.pop_back();
+
+    outfile << "P " << i;
+    if ((i < Marks.size()) && (!Marks[i].empty()))
+      outfile << " " << Marks[i];
+    outfile << "\n";
+
+    outfile << "V " << Seq.size() << "\n";
+    for (size_t j = 0; j < Seq.size(); j++) {
+      assert(Seq[j] >= 0);
+      assert(Seq[j] < (int)VertPos.size());
+      const Geo::Point3<ScalarType> &P = VertPos[Seq[j]];
+      outfile << P.X << " " << P.Y << " " << P.Z << "\n";
+    }
+
+    size_t NumE = (Seq.size() < 2) ? 0 : (Closed ? Seq.size() : Seq.size() - 1);
+    outfile << "E " << NumE << "\n";
+    for (size_t j = 0; j < NumE; j++)
+      outfile << j << " " << (j + 1) % Seq.size() << "\n";
+    if (!outfile)
+      return false;
+  }
+
+  outfile.close();
+  return true;
+}
+
+// NEW: the paths independent from the mesh, with shared points:
+//   V <n>        then n lines "x y z": all the points used by the paths, once
+//                (a vertex shared by several paths is written once)
+//   P <i> [<Mark>]
+//   then one point index per line (0-based, in the V list); a closed path
+//   repeats its first point at the end (as WritePath)
+// repeated consecutive vertices are skipped.
+template <class ScalarType>
+inline bool WritePathPoints(const std::string &filename,
+                            const std::vector<Geo::Point3<ScalarType>> &VertPos,
+                            const std::vector<std::vector<int>> &Path,
+                            const std::vector<std::string> &Marks,
+                            bool writeInfo = true) {
+  if (writeInfo)
+    std::cout << "Saving:" << filename.c_str() << std::endl;
+
+  // the points, in order of first use
+  std::map<int, int> PointIndex;
+  std::vector<int> PointVert;
+  std::vector<std::vector<int>> PathPoints(Path.size());
+  for (size_t i = 0; i < Path.size(); i++)
+    for (size_t j = 0; j < Path[i].size(); j++) {
+      int IndexV = Path[i][j];
+      assert(IndexV >= 0);
+      assert(IndexV < (int)VertPos.size());
+      if ((j > 0) && (Path[i][j - 1] == IndexV))
+        continue;
+      if (PointIndex.count(IndexV) == 0) {
+        PointIndex[IndexV] = (int)PointVert.size();
+        PointVert.push_back(IndexV);
+      }
+      PathPoints[i].push_back(PointIndex[IndexV]);
+    }
+
+  std::ofstream outfile(filename);
+  if (!outfile) {
+    std::cerr << "Error: Could not open file " << filename.c_str() << std::endl;
+    return false;
+  }
+  outfile.precision(10);
+
+  outfile << "V " << PointVert.size() << "\n";
+  for (size_t i = 0; i < PointVert.size(); i++) {
+    const Geo::Point3<ScalarType> &P = VertPos[PointVert[i]];
+    outfile << P.X << " " << P.Y << " " << P.Z << "\n";
+  }
+  for (size_t i = 0; i < PathPoints.size(); i++) {
+    outfile << "P " << i;
+    if ((i < Marks.size()) && (!Marks[i].empty()))
+      outfile << " " << Marks[i];
+    outfile << "\n";
+    for (size_t j = 0; j < PathPoints[i].size(); j++)
+      outfile << PathPoints[i][j] << "\n";
+  }
+  if (!outfile)
+    return false;
+  outfile.close();
+  return true;
+}
+
 template <class ScalarType>
 inline bool
 WriteCrossGraphPath(const std::string &filename,
